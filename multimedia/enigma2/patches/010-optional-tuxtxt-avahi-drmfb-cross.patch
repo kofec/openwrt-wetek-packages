@@ -1,0 +1,173 @@
+diff --git a/configure.ac b/configure.ac
+index 5cff592..0bdc495 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -30,11 +30,36 @@ AM_CONDITIONAL(HAVE_GIT_DIR, test -d "$srcdir/.git")
+ AM_CONDITIONAL(HAVE_FAKE_GIT_DIR, test -f "$srcdir/.git/last_commit_info")
+ 
+ dnl versions of plugins-base
+-PKG_CHECK_MODULES(TUXTXT, tuxbox-tuxtxt)
++AC_ARG_WITH(tuxtxt,
++	AS_HELP_STRING([--without-tuxtxt],[disable tuxtxt support]),
++	[with_tuxtxt="$withval"],[with_tuxtxt="yes"])
++if test "$with_tuxtxt" = "yes"; then
++	PKG_CHECK_MODULES(TUXTXT, tuxbox-tuxtxt)
++	AC_DEFINE(HAVE_TUXTXT, 1, [Define when tuxtxt support is enabled])
++fi
++AM_CONDITIONAL(HAVE_TUXTXT, test "$with_tuxtxt" = "yes")
++
+ PKG_CHECK_MODULES(BASE, [freetype2 fribidi glib-2.0 libdvbsi++ libpng libxml-2.0 sigc++-3.0 libssl libcrypto])
+ PKG_CHECK_MODULES(LIBDDVD, libdreamdvd, HAVE_LIBDDVD="yes", HAVE_LIBDDVD="no")
+ AM_CONDITIONAL(HAVE_LIBDDVD, test "$HAVE_LIBDDVD" = "yes")
+-PKG_CHECK_MODULES(AVAHI, avahi-client)
++
++AC_ARG_WITH(avahi,
++	AS_HELP_STRING([--without-avahi],[disable avahi support]),
++	[with_avahi="$withval"],[with_avahi="yes"])
++if test "$with_avahi" = "yes"; then
++	PKG_CHECK_MODULES(AVAHI, avahi-client)
++	AC_DEFINE(HAVE_AVAHI, 1, [Define when avahi support is enabled])
++fi
++AM_CONDITIONAL(HAVE_AVAHI, test "$with_avahi" = "yes")
++
++AC_ARG_WITH(drmfb,
++	AS_HELP_STRING([--with-drmfb],[use DRM/KMS ARGB8888 framebuffer backend]),
++	[with_drmfb="$withval"],[with_drmfb="no"])
++if test "$with_drmfb" = "yes"; then
++	PKG_CHECK_MODULES(LIBDRM, libdrm)
++	AC_DEFINE(HAVE_DRMFB, 1, [Define when using DRM/KMS ARGB8888 framebuffer backend])
++fi
++AM_CONDITIONAL(HAVE_DRMFB, test "$with_drmfb" = "yes")
+ 
+ AC_CHECK_LIB([udfread], [udfread_init])
+ AC_CHECK_LIB([dl], [dlopen], [LIBDL_LIBS="-ldl"], [AC_MSG_ERROR([Could not find libdl])])
+@@ -258,7 +283,7 @@ AX_CHECK_COMPILE_FLAG([-Wattribute-alias=1], [CXXFLAGS="$CXXFLAGS -Wattribute-al
+ 
+ CPPFLAGS="$CPPFLAGS $PYTHON_CPPFLAGS"
+ CFLAGS="$CFLAGS -Wall"
+-CXXFLAGS="$CXXFLAGS -Wall -Wextra -Werror \
++CXXFLAGS="$CXXFLAGS -Wall -Wextra \
+ 	-Wformat=2 -Wformat-overflow=2 -Wformat-nonliteral -Wformat-security \
+ 	-Wimplicit-fallthrough=5 -Wduplicated-branches -Wtrampolines \
+ 	-Wdangling-else -Wshift-overflow=2 -Wswitch \
+diff --git a/lib/base/e2avahi.cpp b/lib/base/e2avahi.cpp
+index fd77d71..fa20067 100644
+--- a/lib/base/e2avahi.cpp
++++ b/lib/base/e2avahi.cpp
+@@ -1,5 +1,6 @@
+ #include "e2avahi.h"
+ #include "ebase.h"
++#ifdef HAVE_AVAHI
+ #include <avahi-common/error.h>
+ #include <avahi-client/client.h>
+ #include <avahi-client/publish.h>
+@@ -454,3 +455,10 @@ void e2avahi_resolve_cancel(const char* service_type, E2AvahiResolveCallback cal
+ 	}
+ 	avahi_browsers.erase(it);
+ }
++#else
++void e2avahi_init(eMainloop*) {}
++void e2avahi_close() {}
++void e2avahi_announce(const char*, const char*, unsigned short) {}
++void e2avahi_resolve(const char*, E2AvahiResolveCallback, void*) {}
++void e2avahi_resolve_cancel(const char*, E2AvahiResolveCallback, void*) {}
++#endif
+diff --git a/lib/components/tuxtxtapp.cpp b/lib/components/tuxtxtapp.cpp
+index 1bb6d88..b6d0f94 100644
+--- a/lib/components/tuxtxtapp.cpp
++++ b/lib/components/tuxtxtapp.cpp
+@@ -8,12 +8,21 @@
+ #include <lib/gui/ewidgetdesktop.h>
+ #include <lib/python/python.h>
+ 
++#ifdef HAVE_TUXTXT
+ extern "C" int tuxtxt_run_ui(int pid, int demux);
+ extern "C" int tuxtxt_init();
+ extern "C" void tuxtxt_start(int tpid, int demux);
+ extern "C" int tuxtxt_stop();
+ extern "C" void tuxtxt_close();
+ extern "C" void tuxtxt_handlePressedKey(int key);
++#else
++static inline int tuxtxt_run_ui(int, int) { return 0; }
++static inline int tuxtxt_init() { return 0; }
++static inline void tuxtxt_start(int, int) {}
++static inline int tuxtxt_stop() { return 0; }
++static inline void tuxtxt_close() {}
++static inline void tuxtxt_handlePressedKey(int) {}
++#endif
+ 
+ eAutoInitP0<eTuxtxtApp> init_eTuxtxtApp(eAutoInitNumbers::lowlevel, "Tuxtxt");
+ eTuxtxtApp *eTuxtxtApp::instance = NULL;
+diff --git a/lib/gdi/Makefile.inc b/lib/gdi/Makefile.inc
+index 3644a8a..0a0cb71 100644
+--- a/lib/gdi/Makefile.inc
++++ b/lib/gdi/Makefile.inc
+@@ -1,6 +1,6 @@
+ noinst_LIBRARIES += gdi/libenigma_gdi.a
+ 
+-gdi_libenigma_gdi_a_CXXFLAGS = $(LIBSDL_CFLAGS)
++gdi_libenigma_gdi_a_CXXFLAGS = $(LIBSDL_CFLAGS) $(LIBDRM_CFLAGS)
+ 
+ gdi_libenigma_gdi_a_SOURCES = \
+ 	gdi/accel.cpp \
+diff --git a/lib/python/Makefile.inc b/lib/python/Makefile.inc
+index 8fa5a6d..ccd7e71 100644
+--- a/lib/python/Makefile.inc
++++ b/lib/python/Makefile.inc
+@@ -29,6 +29,7 @@ EXTRA_DIST += \
+ @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/python/enigma_python.Pcpp@am__quote@
+ 
+ .i.cpp:
++	$(AM_V_at)mkdir -p $(DEPDIR)/python
+ 	$(AM_V_GEN)$(SWIG) $(AX_SWIG_PYTHON_OPT) -MT $@ -MD -MF $(DEPDIR)/$*.Tpo -I$(top_srcdir) -O -nortti -nothreads -o $@ $<
+ 	$(AM_V_at)mv -f $(DEPDIR)/$*.Tpo $(DEPDIR)/$*.Pcpp
+ 	$(AM_V_at)sed -i 's/_ENUMS\([(),]\)/\1/g' python/enigma.py
+diff --git a/m4/ax_python_devel.m4 b/m4/ax_python_devel.m4
+index 0738948..4eeeecd 100644
+--- a/m4/ax_python_devel.m4
++++ b/m4/ax_python_devel.m4
+@@ -383,8 +383,8 @@ print(sitedir)"`
+ 			PYTHON_SITE_PKG2=`$PYTHON -c "$IMPORT_SYSCONFIG; \
+ 				print (sysconfig.get_python_lib(0,0));"`
+ 		fi
++		PYTHON_SITE_PKG="$ac_python_libdir_XCompile$PYTHON_SITE_PKG2"
+ 	   fi
+-	   PYTHON_SITE_PKG="$ac_python_libdir_XCompile$PYTHON_SITE_PKG2"
+ 	   AC_MSG_RESULT([$PYTHON_SITE_PKG])
+ 	   AC_SUBST([PYTHON_SITE_PKG])
+ 
+@@ -413,8 +413,8 @@ print(sitedir)"`
+ 			PYTHON_PLATFORM_SITE_PKG2=`$PYTHON -c "$IMPORT_SYSCONFIG; \
+ 				print (sysconfig.get_python_lib(1,0));"`
+ 		fi
++		PYTHON_PLATFORM_SITE_PKG="$ac_python_libdir_XCompile$PYTHON_PLATFORM_SITE_PKG2"
+ 	   fi
+-	   PYTHON_PLATFORM_SITE_PKG="$ac_python_libdir_XCompile$PYTHON_PLATFORM_SITE_PKG2"
+ 	   AC_MSG_RESULT([$PYTHON_PLATFORM_SITE_PKG])
+ 	   AC_SUBST([PYTHON_PLATFORM_SITE_PKG])
+ 
+diff --git a/main/Makefile.am b/main/Makefile.am
+index 7fefdff..f0f4f5a 100644
+--- a/main/Makefile.am
++++ b/main/Makefile.am
+@@ -38,14 +38,18 @@ enigma2_LDADD = \
+ 	@LIBGIF_LIBS@ \
+ 	@LIBJPEG_LIBS@ \
+ 	@LIBSDL_LIBS@ \
++	@LIBDRM_LIBS@ \
+ 	@LIBXINE_LIBS@ \
+ 	@PTHREAD_LIBS@ \
+ 	@PYTHON_LIBS@ \
+ 	@LIBDDVD_LIBS@ \
+ 	@ALSA_LIBS@ \
+ 	@AVAHI_LIBS@ \
+-	@LIBDL_LIBS@ \
+-	-ltuxtxt32bpp
++	@LIBDL_LIBS@
++
++if HAVE_TUXTXT
++enigma2_LDADD += -ltuxtxt32bpp
++endif
+ 
+ enigma2_LDFLAGS = -Wl,--export-dynamic
+ 

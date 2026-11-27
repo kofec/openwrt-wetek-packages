@@ -1,0 +1,16 @@
+--- a/xbmc/platform/posix/Filesystem.cpp
++++ b/xbmc/platform/posix/Filesystem.cpp
+@@ -36,9 +36,12 @@
+ {
+   ec.clear();
+   space_info sp;
+-#if defined(TARGET_LINUX)
++#if defined(TARGET_LINUX) && defined(__GLIBC__)
+   struct statvfs64 fsInfo;
+   auto result = statvfs64(CSpecialProtocol::TranslatePath(path).c_str(), &fsInfo);
++#elif defined(TARGET_LINUX)
++  struct statvfs fsInfo;
++  auto result = statvfs(CSpecialProtocol::TranslatePath(path).c_str(), &fsInfo);
+ #else
+   struct statfs fsInfo;
+   // is 64-bit on android and darwin (10.6SDK + any iOS)

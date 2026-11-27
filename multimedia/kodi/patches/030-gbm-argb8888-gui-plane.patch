@@ -1,0 +1,72 @@
+From: kofec
+Subject: [PATCH] windowing/gbm: use an ARGB8888 gui plane when XRGB8888 is missing
+
+The OSD planes of Amlogic Meson6/Meson8 (drm/meson) only offer ARGB8888,
+ABGR8888, RGB888 and RGB565: these SoCs can't replace the alpha byte, so
+the driver doesn't advertise XRGB8888. FindPlanes() then finds no gui
+plane, leaves m_crtc NULL and Kodi segfaults on startup.
+
+Accept an ARGB8888-only plane, keep the alpha format on page flips
+(Kodi's GUI blending keeps the alpha channel valid, as it does for the
+video underlay case) and fail cleanly instead of crashing.
+
+diff -urN a/xbmc/windowing/gbm/drm/DRMAtomic.cpp b/xbmc/windowing/gbm/drm/DRMAtomic.cpp
+--- a/xbmc/windowing/gbm/drm/DRMAtomic.cpp	2026-11-19 05:02:16.445313257 +0000
++++ b/xbmc/windowing/gbm/drm/DRMAtomic.cpp	2026-11-19 05:02:16.446981036 +0000
+@@ -182,7 +182,8 @@
+   {
+     if (videoLayer)
+       m_gui_plane->SetFormat(CDRMUtils::FourCCWithAlpha(m_gui_plane->GetFormat()));
+-    else
++    else if (m_gui_plane->SupportsFormat(
++                 CDRMUtils::FourCCWithoutAlpha(m_gui_plane->GetFormat())))
+       m_gui_plane->SetFormat(CDRMUtils::FourCCWithoutAlpha(m_gui_plane->GetFormat()));
+ 
+     drm_fb = CDRMUtils::DrmFbGetFromBo(bo);
+diff -urN a/xbmc/windowing/gbm/drm/DRMUtils.cpp b/xbmc/windowing/gbm/drm/DRMUtils.cpp
+--- a/xbmc/windowing/gbm/drm/DRMUtils.cpp	2026-11-19 05:02:16.445219994 +0000
++++ b/xbmc/windowing/gbm/drm/DRMUtils.cpp	2026-11-19 05:02:16.446806606 +0000
+@@ -208,7 +208,8 @@
+             return (plane->GetPlaneId() != videoPlaneId &&
+                     (videoPlaneId == 0 || plane->SupportsFormat(DRM_FORMAT_ARGB8888)) &&
+                     (plane->SupportsFormat(DRM_FORMAT_XRGB2101010) ||
+-                     plane->SupportsFormat(DRM_FORMAT_XRGB8888)));
++                     plane->SupportsFormat(DRM_FORMAT_XRGB8888) ||
++                     plane->SupportsFormat(DRM_FORMAT_ARGB8888)));
+           }
+           return false;
+         });
+@@ -232,6 +233,12 @@
+     }
+   }
+ 
++  if (!m_crtc || !m_gui_plane)
++  {
++    CLog::Log(LOGERROR, "CDRMUtils::{} - no usable crtc/gui plane found", __FUNCTION__);
++    return false;
++  }
++
+   CLog::Log(LOGINFO, "CDRMUtils::{} - using crtc: {}", __FUNCTION__, m_crtc->GetCrtcId());
+ 
+   // video plane may not be available
+@@ -245,12 +252,19 @@
+     CLog::Log(LOGDEBUG, "CDRMUtils::{} - using 10bit gui plane {}", __FUNCTION__,
+               m_gui_plane->GetPlaneId());
+   }
+-  else
++  else if (m_gui_plane->SupportsFormat(DRM_FORMAT_XRGB8888))
+   {
+     m_gui_plane->SetFormat(DRM_FORMAT_XRGB8888);
+     CLog::Log(LOGDEBUG, "CDRMUtils::{} - using gui plane {}", __FUNCTION__,
+               m_gui_plane->GetPlaneId());
+   }
++  else
++  {
++    // e.g. the OSD planes of Amlogic Meson6/8 can't ignore the alpha byte
++    m_gui_plane->SetFormat(DRM_FORMAT_ARGB8888);
++    CLog::Log(LOGINFO, "CDRMUtils::{} - gui plane {} has no XRGB8888, using ARGB8888",
++              __FUNCTION__, m_gui_plane->GetPlaneId());
++  }
+ 
+   return true;
+ }

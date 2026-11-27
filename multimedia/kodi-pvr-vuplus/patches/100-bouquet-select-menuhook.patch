@@ -1,0 +1,639 @@
+From 4ba01aa9ec1fe92a061e3de93184a1ea30511893 Mon Sep 17 00:00:00 2001
+From: Michal Kowalski <kofec@poczta.fm>
+Date: Wed, 25 Nov 2026 14:21:02 +0100
+Subject: [PATCH] Add menu hooks to select bouquets from the set-top box
+
+Typing the exact, case-sensitive bouquet names for the 'Some bouquets'
+fetch mode with a remote is error-prone. Add a dialog which reads the
+TV or radio bouquets from the set-top box over OpenWebif and lets the
+user fill the bouquet slots from that list. A name can still be entered
+manually.
+
+The dialog can be opened from the client specific settings (one hook for
+TV and one for radio) and from the context menu of any channel, which
+picks TV or radio from the channel.
+
+Only single selection dialogs are used: the multi selection dialog of
+the add-on API never reports its first entry as selected.
+
+Storing the selection sets the fetch mode, the number of bouquets and
+the slot names. Kodi transfers all settings back to the add-on after each
+value is stored, so the restart requests caused by these intermediate
+states are suppressed and the channels and groups are reloaded by the
+update thread instead.
+---
+ README.md                                     |   3 +
+ .../resource.language.en_gb/strings.po        |  75 ++++++
+ src/Enigma2.cpp                               | 221 +++++++++++++++++-
+ src/Enigma2.h                                 |  22 ++
+ src/enigma2/ChannelGroups.cpp                 |  53 +++++
+ src/enigma2/ChannelGroups.h                   |   1 +
+ src/enigma2/InstanceSettings.cpp              |  64 +++++
+ src/enigma2/InstanceSettings.h                |   6 +
+ 8 files changed, 444 insertions(+), 1 deletion(-)
+
+diff --git a/README.md b/README.md
+index 0339522..caa5720 100644
+--- a/README.md
++++ b/README.md
+@@ -188,6 +188,9 @@ If Kodi PVR is set to use the channel numbers from the backend the numbers will
+     - `As last bouquet` - Explicitly fetch them as the last bouquet.
+ * **Exclude last scanned bouquet**: Last scanned is a system bouquet containing all the TV and Radio channels found in the last scan. Any Radio channels found in the Last Scanned bouquet can be displayed as a group called ```Last Scanned (Radio)``` in Kodi. For Radio this group is excluded by default. Disable this option to show this group.
+ 
++#### Selecting bouquets from a list
++Instead of typing the bouquet names for the `Some bouquets` fetch mode they can be picked from a list read from the set-top box. Open the context menu of any channel, e.g. in `TV->Channels`, and choose `Select bouquets from set-top box` (TV or radio bouquets depending on the channel), or go to `Settings->PVR & Live TV->General->Client specific settings` and choose `Select TV bouquets from set-top box` or `Select radio bouquets from set-top box`. The dialog shows one entry per bouquet like the add-on settings: select an entry to replace or remove its bouquet, `[Add bouquet...]` adds one (up to 5) and `[Enter bouquet name manually...]` allows a name which is not on the list. `[Save and reload channels]` sets the fetch mode to `Some bouquets`, stores the number of bouquets and their names in the add-on settings and reloads the channels and groups without restarting the add-on.
++
+ ### EPG
+ Within this tab options that refer to EPG data can be set. Excluding logging missing genre text mappings all other options will require clearing the EPG cache to take effect. This can be done by going to `Settings->PVR & Live TV->Guide->Clear cache` in Kodi after the addon restarts.
+ 
+diff --git a/pvr.vuplus/resources/language/resource.language.en_gb/strings.po b/pvr.vuplus/resources/language/resource.language.en_gb/strings.po
+index 4b1a762..dbcb88f 100644
+--- a/pvr.vuplus/resources/language/resource.language.en_gb/strings.po
++++ b/pvr.vuplus/resources/language/resource.language.en_gb/strings.po
+@@ -1488,3 +1488,78 @@ msgstr ""
+ msgctxt "#30766"
+ msgid "The MAC address of the Engima2 STB to be used for WoL (Wake On LAN)."
+ msgstr ""
++
++#. label: Settings menu hook - select TV bouquets
++msgctxt "#30780"
++msgid "Select TV bouquets from set-top box"
++msgstr ""
++
++#. label: Settings menu hook - select radio bouquets
++msgctxt "#30781"
++msgid "Select radio bouquets from set-top box"
++msgstr ""
++
++#. application: Bouquet selection - list entry to enter a bouquet name manually
++msgctxt "#30782"
++msgid "[Enter bouquet name manually...]"
++msgstr ""
++
++#. application: Bouquet selection - keyboard heading
++msgctxt "#30783"
++msgid "Bouquet name (case-sensitive)"
++msgstr ""
++
++#. application: Bouquet selection - configured bouquet missing on the set-top box, %s is the bouquet name
++msgctxt "#30784"
++msgid "%s (not found on set-top box)"
++msgstr ""
++
++#. application: Bouquet selection
++msgctxt "#30785"
++msgid "Unable to load the list of bouquets from the set-top box."
++msgstr ""
++
++#. application: Bouquet selection
++msgctxt "#30786"
++msgid "Please select at least one bouquet."
++msgstr ""
++
++#. application: Bouquet selection
++msgctxt "#30787"
++msgid "Unable to store the selected bouquets, see the Kodi log for details."
++msgstr ""
++
++#. notification: Enigma2
++msgctxt "#30788"
++msgid "Enigma2: TV bouquets changed, reloading..."
++msgstr ""
++
++#. notification: Enigma2
++msgctxt "#30789"
++msgid "Enigma2: Radio bouquets changed, reloading..."
++msgstr ""
++
++#. application: Bouquet selection - one entry per bouquet slot, %d is the slot number and %s the bouquet name
++msgctxt "#30790"
++msgid "Bouquet %d: %s"
++msgstr ""
++
++#. application: Bouquet selection - list entry to add a bouquet
++msgctxt "#30791"
++msgid "[Add bouquet...]"
++msgstr ""
++
++#. application: Bouquet selection - list entry to store the selection
++msgctxt "#30792"
++msgid "[Save and reload channels]"
++msgstr ""
++
++#. application: Bouquet selection - list entry to remove the bouquet from its slot
++msgctxt "#30793"
++msgid "[Remove this bouquet]"
++msgstr ""
++
++#. label: Channel menu hook - select bouquets, TV or radio depending on the channel
++msgctxt "#30794"
++msgid "Select bouquets from set-top box"
++msgstr ""
+diff --git a/src/Enigma2.cpp b/src/Enigma2.cpp
+index e039915..f188dd5 100644
+--- a/src/Enigma2.cpp
++++ b/src/Enigma2.cpp
+@@ -23,6 +23,9 @@
+ #include <string>
+ 
+ #include <kodi/General.h>
++#include <kodi/gui/dialogs/Keyboard.h>
++#include <kodi/gui/dialogs/OK.h>
++#include <kodi/gui/dialogs/Select.h>
+ #include <kodi/tools/StringUtils.h>
+ 
+ using namespace enigma2;
+@@ -48,6 +51,10 @@ Enigma2::Enigma2(const kodi::addon::IInstanceInfo& instance)
+ {
+   m_timers.AddTimerChangeWatcher(&m_dueRecordingUpdate);
+ 
++  AddMenuHook(kodi::addon::PVRMenuhook(MENUHOOK_SELECT_TV_BOUQUETS, 30780, PVR_MENUHOOK_SETTING));
++  AddMenuHook(kodi::addon::PVRMenuhook(MENUHOOK_SELECT_RADIO_BOUQUETS, 30781, PVR_MENUHOOK_SETTING));
++  AddMenuHook(kodi::addon::PVRMenuhook(MENUHOOK_CHANNEL_SELECT_BOUQUETS, 30794, PVR_MENUHOOK_CHANNEL));
++
+   connectionManager = new ConnectionManager(*this, m_settings);
+ }
+ 
+@@ -61,7 +68,14 @@ Enigma2::~Enigma2()
+ ADDON_STATUS Enigma2::SetInstanceSetting(const std::string& settingName,
+                                          const kodi::addon::CSettingValue& settingValue)
+ {
+-  return m_settings->SetSetting(settingName, settingValue);
++  const ADDON_STATUS status = m_settings->SetSetting(settingName, settingValue);
++
++  // Kodi transfers all settings back after each value stored for the selected bouquets,
++  // the intermediate states must not restart the client. The channels are reloaded afterwards.
++  if (status == ADDON_STATUS_NEED_RESTART && m_settings->IsStoringChannelGroups())
++    return ADDON_STATUS_OK;
++
++  return status;
+ }
+ 
+ PVR_ERROR Enigma2::GetCapabilities(kodi::addon::PVRCapabilities& capabilities)
+@@ -217,6 +231,199 @@ PVR_ERROR Enigma2::OnSystemWake()
+   return PVR_ERROR_NO_ERROR;
+ }
+ 
++/***************************************************************************
++ * Menu hooks
++ **************************************************************************/
++
++PVR_ERROR Enigma2::CallSettingsMenuHook(const kodi::addon::PVRMenuhook& menuhook)
++{
++  if (menuhook.GetHookId() == MENUHOOK_SELECT_TV_BOUQUETS)
++    return SelectChannelGroups(false);
++  else if (menuhook.GetHookId() == MENUHOOK_SELECT_RADIO_BOUQUETS)
++    return SelectChannelGroups(true);
++
++  return PVR_ERROR_INVALID_PARAMETERS;
++}
++
++PVR_ERROR Enigma2::CallChannelMenuHook(const kodi::addon::PVRMenuhook& menuhook,
++                                       const kodi::addon::PVRChannel& item)
++{
++  if (menuhook.GetHookId() == MENUHOOK_CHANNEL_SELECT_BOUQUETS)
++    return SelectChannelGroups(item.GetIsRadio());
++
++  return PVR_ERROR_INVALID_PARAMETERS;
++}
++
++namespace
++{
++
++bool ContainsName(const std::vector<std::string>& names, const std::string& name)
++{
++  return std::find(names.begin(), names.end(), name) != names.end();
++}
++
++} // unnamed namespace
++
++PVR_ERROR Enigma2::SelectChannelGroups(bool radio)
++{
++  const std::string heading = kodi::addon::GetLocalizedString(radio ? 30781 : 30780);
++
++  std::vector<std::string> backendGroupNames;
++  if (!IsConnected() || !m_channelGroups.LoadBackendChannelGroupNames(backendGroupNames, radio) ||
++      backendGroupNames.empty())
++  {
++    kodi::gui::dialogs::OK::ShowAndGetInput(heading, kodi::addon::GetLocalizedString(30785)); // Unable to load the bouquets
++    return PVR_ERROR_SERVER_ERROR;
++  }
++
++  std::vector<std::string> currentGroupNames;
++  {
++    std::lock_guard<std::mutex> lock(m_mutex);
++    currentGroupNames = m_settings->GetSomeChannelGroupNames(radio);
++  }
++
++  // One entry per bouquet slot like in the add-on settings, followed by the actions. Only single
++  // selection dialogs are used, the multi selection dialog never reports its first entry as selected.
++  std::vector<std::string> groupNames = currentGroupNames;
++  int focusedEntry = 0;
++  while (true)
++  {
++    std::vector<std::string> entries;
++    for (size_t i = 0; i < groupNames.size(); i++)
++    {
++      const std::string displayName = ContainsName(backendGroupNames, groupNames[i])
++          ? groupNames[i]
++          : StringUtils::Format(kodi::addon::GetLocalizedString(30784).c_str(), groupNames[i].c_str()); // %s (not found on set-top box)
++      entries.emplace_back(StringUtils::Format(kodi::addon::GetLocalizedString(30790).c_str(), static_cast<int>(i) + 1, displayName.c_str())); // Bouquet %d: %s
++    }
++
++    int addEntry = -1;
++    if (static_cast<int>(groupNames.size()) < MAX_NUM_SOME_GROUPS)
++    {
++      addEntry = static_cast<int>(entries.size());
++      entries.emplace_back(kodi::addon::GetLocalizedString(30791)); // [Add bouquet...]
++    }
++    const int saveEntry = static_cast<int>(entries.size());
++    entries.emplace_back(kodi::addon::GetLocalizedString(30792)); // [Save and reload channels]
++
++    if ((groupNames.empty() && addEntry >= 0) || focusedEntry > saveEntry)
++      focusedEntry = groupNames.empty() ? addEntry : saveEntry;
++
++    const int selectedEntry = kodi::gui::dialogs::Select::Show(heading, entries, focusedEntry);
++    if (selectedEntry < 0)
++      return PVR_ERROR_NO_ERROR; // cancelled, nothing changed
++
++    focusedEntry = selectedEntry;
++
++    if (selectedEntry == saveEntry)
++    {
++      if (!groupNames.empty())
++        break;
++
++      kodi::gui::dialogs::OK::ShowAndGetInput(heading, kodi::addon::GetLocalizedString(30786)); // Select at least one
++      continue;
++    }
++
++    if (selectedEntry == addEntry)
++    {
++      std::string groupName;
++      if (ChooseChannelGroup(heading, backendGroupNames, groupNames, groupName, false) == ChannelGroupChoice::CHOSEN)
++      {
++        groupNames.emplace_back(groupName);
++        focusedEntry = static_cast<int>(groupNames.size()); // the add entry again or save when all slots are used
++      }
++      continue;
++    }
++
++    if (selectedEntry < static_cast<int>(groupNames.size()))
++    {
++      std::string groupName = groupNames[selectedEntry];
++      const ChannelGroupChoice choice = ChooseChannelGroup(heading, backendGroupNames, groupNames, groupName, true);
++      if (choice == ChannelGroupChoice::CHOSEN)
++        groupNames[selectedEntry] = groupName;
++      else if (choice == ChannelGroupChoice::REMOVED)
++        groupNames.erase(groupNames.begin() + selectedEntry);
++    }
++  }
++
++  if (groupNames == currentGroupNames)
++    return PVR_ERROR_NO_ERROR;
++
++  bool stored = false;
++  {
++    std::lock_guard<std::mutex> lock(m_mutex);
++    stored = m_settings->SetSomeChannelGroups(radio, groupNames);
++  }
++
++  if (!stored)
++    kodi::gui::dialogs::OK::ShowAndGetInput(heading, kodi::addon::GetLocalizedString(30787)); // Unable to store the bouquets
++
++  // Reload from the update thread so the GUI is not blocked while channels are loaded
++  m_dueChannelsAndGroupsReload = true;
++  kodi::QueueNotification(QUEUE_INFO, "", kodi::addon::GetLocalizedString(radio ? 30789 : 30788));
++
++  return PVR_ERROR_NO_ERROR;
++}
++
++Enigma2::ChannelGroupChoice Enigma2::ChooseChannelGroup(const std::string& heading,
++                                                        const std::vector<std::string>& backendGroupNames,
++                                                        const std::vector<std::string>& selectedGroupNames,
++                                                        std::string& groupName,
++                                                        bool canRemove)
++{
++  // Bouquets already used by another slot are not offered again
++  std::vector<std::string> entries;
++  int focusedEntry = -1;
++  for (const auto& backendGroupName : backendGroupNames)
++  {
++    if (backendGroupName != groupName && ContainsName(selectedGroupNames, backendGroupName))
++      continue;
++
++    if (backendGroupName == groupName)
++      focusedEntry = static_cast<int>(entries.size());
++    entries.emplace_back(backendGroupName);
++  }
++  const int numBackendEntries = static_cast<int>(entries.size());
++
++  const int manualEntry = static_cast<int>(entries.size());
++  entries.emplace_back(kodi::addon::GetLocalizedString(30782)); // [Enter bouquet name manually...]
++  int removeEntry = -1;
++  if (canRemove)
++  {
++    removeEntry = static_cast<int>(entries.size());
++    entries.emplace_back(kodi::addon::GetLocalizedString(30793)); // [Remove this bouquet]
++  }
++
++  const int selectedEntry = kodi::gui::dialogs::Select::Show(heading, entries, focusedEntry);
++  if (selectedEntry < 0)
++    return ChannelGroupChoice::CANCELLED;
++
++  if (selectedEntry == removeEntry)
++    return ChannelGroupChoice::REMOVED;
++
++  if (selectedEntry < numBackendEntries)
++  {
++    groupName = entries[selectedEntry];
++    return ChannelGroupChoice::CHOSEN;
++  }
++
++  if (selectedEntry == manualEntry)
++  {
++    std::string enteredName = groupName;
++    if (!kodi::gui::dialogs::Keyboard::ShowAndGetInput(enteredName, kodi::addon::GetLocalizedString(30783), false) || // Bouquet name
++        enteredName.empty())
++      return ChannelGroupChoice::CANCELLED;
++
++    if (enteredName != groupName && ContainsName(selectedGroupNames, enteredName))
++      return ChannelGroupChoice::CANCELLED; // already in another slot
++
++    groupName = enteredName;
++    return ChannelGroupChoice::CHOSEN;
++  }
++
++  return ChannelGroupChoice::CANCELLED;
++}
++
+ /***************************************************************************
+  * Device and helpers
+  **************************************************************************/
+@@ -247,6 +454,18 @@ void Enigma2::Process()
+     updateTimer += static_cast<unsigned int>(currentUpdateTimeSeconds - lastUpdateTimeSeconds);
+     lastUpdateTimeSeconds = currentUpdateTimeSeconds;
+ 
++    if (m_dueChannelsAndGroupsReload)
++    {
++      // Channel groups (bouquets) were changed from the settings menu hook
++      std::lock_guard<std::mutex> lock(m_mutex);
++      if (m_running && m_isConnected)
++      {
++        m_dueChannelsAndGroupsReload = false;
++        Logger::Log(LEVEL_INFO, "%s Bouquet selection changed, reloading channels, groups and EPG now", __func__);
++        ReloadChannelsGroupsAndEPG();
++      }
++    }
++
+     if (m_dueRecordingUpdate || updateTimer >= (m_settings->GetUpdateIntervalMins() * 60))
+     {
+       updateTimer = 0;
+diff --git a/src/Enigma2.h b/src/Enigma2.h
+index fd99638..f1202c0 100644
+--- a/src/Enigma2.h
++++ b/src/Enigma2.h
+@@ -61,6 +61,10 @@ public:
+   PVR_ERROR OnSystemSleep() override;
+   PVR_ERROR OnSystemWake() override;
+ 
++  PVR_ERROR CallSettingsMenuHook(const kodi::addon::PVRMenuhook& menuhook) override;
++  PVR_ERROR CallChannelMenuHook(const kodi::addon::PVRMenuhook& menuhook,
++                                const kodi::addon::PVRChannel& item) override;
++
+   PVR_ERROR GetCapabilities(kodi::addon::PVRCapabilities& capabilities) override;
+   PVR_ERROR GetBackendName(std::string& name) override;
+   PVR_ERROR GetBackendVersion(std::string& version) override;
+@@ -137,15 +141,33 @@ private:
+   static const int INITIAL_EPG_STEP_SECS = 5;
+   static const int PROCESS_LOOP_WAIT_SECS = 5;
+ 
++  static const unsigned int MENUHOOK_SELECT_TV_BOUQUETS = 1;
++  static const unsigned int MENUHOOK_SELECT_RADIO_BOUQUETS = 2;
++  static const unsigned int MENUHOOK_CHANNEL_SELECT_BOUQUETS = 3;
++
++  enum class ChannelGroupChoice
++  {
++    CANCELLED,
++    CHOSEN,
++    REMOVED,
++  };
++
+   // helper functions
+   std::string GetStreamURL(const std::string& strM3uURL);
+   enigma2::ChannelsChangeState CheckForChannelAndGroupChanges();
+   void ReloadChannelsGroupsAndEPG();
++  PVR_ERROR SelectChannelGroups(bool radio);
++  ChannelGroupChoice ChooseChannelGroup(const std::string& heading,
++                                        const std::vector<std::string>& backendGroupNames,
++                                        const std::vector<std::string>& selectedGroupNames,
++                                        std::string& groupName,
++                                        bool canRemove);
+ 
+   // members
+   bool m_isConnected = false;
+   int m_currentChannel = -1;
+   std::atomic_bool m_dueRecordingUpdate{true};
++  std::atomic_bool m_dueChannelsAndGroupsReload{false};
+   time_t m_lastSignalStatusUpdateSeconds;
+   int m_epgMaxPastDays;
+   int m_epgMaxFutureDays;
+diff --git a/src/enigma2/ChannelGroups.cpp b/src/enigma2/ChannelGroups.cpp
+index 7da8b74..14bf161 100644
+--- a/src/enigma2/ChannelGroups.cpp
++++ b/src/enigma2/ChannelGroups.cpp
+@@ -13,6 +13,7 @@
+ #include "utilities/WebUtils.h"
+ #include "utilities/XMLUtils.h"
+ 
++#include <algorithm>
+ #include <regex>
+ 
+ #include <kodi/General.h>
+@@ -311,6 +312,58 @@ bool ChannelGroups::LoadRadioChannelGroups()
+   return true;
+ }
+ 
++bool ChannelGroups::LoadBackendChannelGroupNames(std::vector<std::string>& groupNames, bool radio) const
++{
++  groupNames.clear();
++
++  std::string url;
++  if (!radio)
++    url = StringUtils::Format("%sweb/getservices", m_settings->GetConnectionURL().c_str());
++  else
++    url = StringUtils::Format("%sweb/getservices?sRef=%s", m_settings->GetConnectionURL().c_str(), WebUtils::URLEncodeInline("1:7:1:0:0:0:0:0:0:0:FROM BOUQUET \"bouquets.radio\" ORDER BY bouquet").c_str());
++
++  const std::string strXML = WebUtils::GetHttpXML(url);
++
++  TiXmlDocument xmlDoc;
++  if (!xmlDoc.Parse(strXML.c_str()))
++  {
++    Logger::Log(LEVEL_ERROR, "%s Unable to parse XML: %s at line %d", __func__, xmlDoc.ErrorDesc(), xmlDoc.ErrorRow());
++    return false;
++  }
++
++  TiXmlHandle hDoc(&xmlDoc);
++
++  TiXmlElement* pElem = hDoc.FirstChildElement("e2servicelist").Element();
++
++  if (!pElem)
++  {
++    Logger::Log(LEVEL_ERROR, "%s Could not find <e2servicelist> element!", __func__);
++    return false;
++  }
++
++  for (TiXmlElement* pNode = pElem->FirstChildElement("e2service"); pNode != nullptr; pNode = pNode->NextSiblingElement("e2service"))
++  {
++    std::string serviceReference;
++    std::string groupName;
++
++    if (!xml::GetString(pNode, "e2servicereference", serviceReference) ||
++        !xml::GetString(pNode, "e2servicename", groupName))
++      continue;
++
++    // Skip labels, hidden entries and separators, the same as when loading the channel groups
++    if (serviceReference.compare(0, 5, "1:64:") == 0 || groupName == "<n/a>" ||
++        StringUtils::EndsWith(groupName.c_str(), " - Separator"))
++      continue;
++
++    if (std::find(groupNames.begin(), groupNames.end(), groupName) == groupNames.end())
++      groupNames.emplace_back(groupName);
++  }
++
++  Logger::Log(LEVEL_DEBUG, "%s Found %d %s bouquets on the set-top box", __func__, static_cast<int>(groupNames.size()), radio ? "radio" : "TV");
++
++  return true;
++}
++
+ void ChannelGroups::AddTVFavouritesChannelGroup()
+ {
+   ChannelGroup newChannelGroup{m_settings};
+diff --git a/src/enigma2/ChannelGroups.h b/src/enigma2/ChannelGroups.h
+index 7f591e4..4d964ba 100644
+--- a/src/enigma2/ChannelGroups.h
++++ b/src/enigma2/ChannelGroups.h
+@@ -36,6 +36,7 @@ namespace enigma2
+     void ClearChannelGroups();
+     std::vector<std::shared_ptr<enigma2::data::ChannelGroup>>& GetChannelGroupsList();
+     bool LoadChannelGroups();
++    bool LoadBackendChannelGroupNames(std::vector<std::string>& groupNames, bool radio) const;
+ 
+   private:
+     bool LoadTVChannelGroups();
+diff --git a/src/enigma2/InstanceSettings.cpp b/src/enigma2/InstanceSettings.cpp
+index b904212..02db71c 100644
+--- a/src/enigma2/InstanceSettings.cpp
++++ b/src/enigma2/InstanceSettings.cpp
+@@ -11,6 +11,9 @@
+ #include "utilities/WebUtils.h"
+ #include "utilities/XMLUtils.h"
+ 
++#include <algorithm>
++#include <array>
++
+ #include <kodi/tools/StringUtils.h>
+ #include <tinyxml.h>
+ 
+@@ -383,6 +386,67 @@ bool InstanceSettings::IsTimeshiftBufferPathValid() const
+   return kodi::vfs::DirectoryExists(m_timeshiftBufferPath) || kodi::vfs::DirectoryExists(ADDON_DATA_BASE_DIR);
+ }
+ 
++std::vector<std::string> InstanceSettings::GetSomeChannelGroupNames(bool radio) const
++{
++  if (radio)
++    return m_radioChannelGroupMode == ChannelGroupMode::SOME_GROUPS ? m_customRadioChannelGroupNameList : std::vector<std::string>{};
++
++  return m_tvChannelGroupMode == ChannelGroupMode::SOME_GROUPS ? m_customTVChannelGroupNameList : std::vector<std::string>{};
++}
++
++bool InstanceSettings::SetSomeChannelGroups(bool radio, const std::vector<std::string>& groupNames)
++{
++  const std::string type = radio ? "radio" : "tv";
++  const std::array<std::string, MAX_NUM_SOME_GROUPS> slotPrefixes = {"one", "two", "three", "four", "five"};
++
++  const int newNumGroups = std::max(DEFAULT_NUM_GROUPS, std::min(static_cast<int>(groupNames.size()), MAX_NUM_SOME_GROUPS));
++  std::array<std::string, MAX_NUM_SOME_GROUPS> newSlots;
++  for (int i = 0; i < MAX_NUM_SOME_GROUPS && i < static_cast<int>(groupNames.size()); i++)
++    newSlots[i] = groupNames[i];
++
++  // Kodi stores each value, reads all settings of the instance back and transfers them to the add-on,
++  // so until the last value is stored the add-on sees a mix of old and new ones. No restart is requested
++  // for these while storing (see Enigma2::SetInstanceSetting()), the caller reloads the channels instead.
++  // The names go first, so the slots are filled before the number of bouquets and the mode make them used.
++  m_storingChannelGroups = true;
++  for (int i = 0; i < MAX_NUM_SOME_GROUPS; i++)
++    m_instance.SetInstanceSettingString(slotPrefixes[i] + type + "group", newSlots[i]);
++  m_instance.SetInstanceSettingInt("num" + type + "groups", newNumGroups);
++  m_instance.SetInstanceSettingEnum<ChannelGroupMode>(type + "groupmode", ChannelGroupMode::SOME_GROUPS);
++  m_storingChannelGroups = false;
++
++  // Kodi does not report failures, so check what it holds now
++  bool stored = m_instance.GetInstanceSettingEnum<ChannelGroupMode>(type + "groupmode") == ChannelGroupMode::SOME_GROUPS &&
++                m_instance.GetInstanceSettingInt("num" + type + "groups") == newNumGroups;
++  for (int i = 0; i < MAX_NUM_SOME_GROUPS; i++)
++    stored = stored && m_instance.GetInstanceSettingString(slotPrefixes[i] + type + "group") == newSlots[i];
++
++  // Use the selection until the next restart even if Kodi did not store all of it
++  ChannelGroupMode& groupMode = radio ? m_radioChannelGroupMode : m_tvChannelGroupMode;
++  int& numGroups = radio ? m_numRadioGroups : m_numTVGroups;
++  std::vector<std::string>& groupNameList = radio ? m_customRadioChannelGroupNameList : m_customTVChannelGroupNameList;
++  const std::array<std::string*, MAX_NUM_SOME_GROUPS> slots = radio
++      ? std::array<std::string*, MAX_NUM_SOME_GROUPS>{&m_oneRadioGroup, &m_twoRadioGroup, &m_threeRadioGroup, &m_fourRadioGroup, &m_fiveRadioGroup}
++      : std::array<std::string*, MAX_NUM_SOME_GROUPS>{&m_oneTVGroup, &m_twoTVGroup, &m_threeTVGroup, &m_fourTVGroup, &m_fiveTVGroup};
++
++  groupMode = ChannelGroupMode::SOME_GROUPS;
++  numGroups = newNumGroups;
++  groupNameList.clear();
++  for (int i = 0; i < MAX_NUM_SOME_GROUPS; i++)
++  {
++    *slots[i] = newSlots[i];
++    if (i < numGroups && !slots[i]->empty())
++      groupNameList.emplace_back(*slots[i]);
++  }
++
++  if (stored)
++    Logger::Log(LEVEL_INFO, "%s Stored %d %s bouquets selected by the user", __func__, numGroups, radio ? "radio" : "TV");
++  else
++    Logger::Log(LEVEL_ERROR, "%s Kodi did not store all of the %d %s bouquets selected by the user", __func__, numGroups, radio ? "radio" : "TV");
++
++  return stored;
++}
++
+ bool InstanceSettings::LoadCustomChannelGroupFile(std::string& xmlFile, std::vector<std::string>& channelGroupNameList)
+ {
+   channelGroupNameList.clear();
+diff --git a/src/enigma2/InstanceSettings.h b/src/enigma2/InstanceSettings.h
+index f98dfa2..40f6015 100644
+--- a/src/enigma2/InstanceSettings.h
++++ b/src/enigma2/InstanceSettings.h
+@@ -31,6 +31,7 @@ namespace enigma2
+   static const int DEFAULT_UPDATE_INTERVAL = 2;
+   static const int DEFAULT_CHANNEL_AND_GROUP_UPDATE_HOUR = 4;
+   static const int DEFAULT_NUM_GROUPS = 1;
++  static const int MAX_NUM_SOME_GROUPS = 5;
+   static const std::string ADDON_DATA_BASE_DIR = "special://userdata/addon_data/pvr.vuplus";
+   static const std::string DEFAULT_PROVIDER_NAME_MAP_FILE = ADDON_DATA_BASE_DIR + "/providers/providerMappings.xml";
+   static const std::string DEFAULT_SHOW_INFO_FILE = ADDON_DATA_BASE_DIR + "/showInfo/English-ShowInfo.xml";
+@@ -255,6 +256,10 @@ namespace enigma2
+     std::vector<std::string>& GetCustomTVChannelGroupNameList() { return m_customTVChannelGroupNameList; }
+     std::vector<std::string>& GetCustomRadioChannelGroupNameList() { return m_customRadioChannelGroupNameList; }
+ 
++    std::vector<std::string> GetSomeChannelGroupNames(bool radio) const;
++    bool SetSomeChannelGroups(bool radio, const std::vector<std::string>& groupNames);
++    bool IsStoringChannelGroups() const { return m_storingChannelGroups; }
++
+   private:
+     InstanceSettings(const InstanceSettings&) = delete;
+     void operator=(const InstanceSettings&) = delete;
+@@ -432,6 +437,7 @@ namespace enigma2
+ 
+     std::vector<std::string> m_customTVChannelGroupNameList;
+     std::vector<std::string> m_customRadioChannelGroupNameList;
++    bool m_storingChannelGroups = false;
+ 
+     //PVR Props
+     std::string m_szUserPath = "";
+-- 
+2.55.0.windows.3
+

@@ -1,0 +1,105 @@
+diff --git a/lib/driver/hdmi_cec.cpp b/lib/driver/hdmi_cec.cpp
+index 840e54d..f55044a 100644
+--- a/lib/driver/hdmi_cec.cpp
++++ b/lib/driver/hdmi_cec.cpp
+@@ -339,14 +339,18 @@ void eHdmiCEC::hdmiEvent(int what)
+ 	if (what & eSocketNotifier::Read)
+ 	{
+ 		bool hasdata = false;
+-		struct cec_rx_message rxmessage;
++		struct cec_rx_message rxmessage = {};
+ 		if (linuxCEC)
+ 		{
+-			struct cec_msg msg;
+-			if (::ioctl(hdmiFd, CEC_RECEIVE, &msg) >= 0)
++			struct cec_msg msg = {};
++			if (::ioctl(hdmiFd, CEC_RECEIVE, &msg) >= 0 && msg.len >= 1)
+ 			{
+-				rxmessage.length = msg.len - 1;
+-				memcpy(&rxmessage.data, &msg.msg[1], rxmessage.length);
++				rxmessage.address = (msg.msg[0] >> 4) & 0x0f;
++				rxmessage.length = (msg.len > 1) ? (msg.len - 1) : 0;
++				if (rxmessage.length > sizeof(rxmessage.data))
++					rxmessage.length = sizeof(rxmessage.data);
++				if (rxmessage.length > 0)
++					memcpy(&rxmessage.data, &msg.msg[1], rxmessage.length);
+ 				hasdata = true;
+ 			}
+ 		}
+@@ -369,7 +373,7 @@ void eHdmiCEC::hdmiEvent(int what)
+ 			}
+ #endif
+ 		}
+-		bool hdmicec_enabled = eConfigManager::getConfigBoolValue("config.hdmicec.enabled", false);
++		bool hdmicec_enabled = eConfigManager::getConfigBoolValue("config.hdmicec.enabled", linuxCEC);
+ 		if (hasdata && hdmicec_enabled)
+ 		{
+ 			bool keypressed = false;
+@@ -381,7 +385,7 @@ void eHdmiCEC::hdmiEvent(int what)
+ 				eDebugNoNewLine(" %02X", rxmessage.data[i]);
+ 			}
+ 			eDebugNoNewLine("\n");
+-			bool hdmicec_report_active_menu = eConfigManager::getConfigBoolValue("config.hdmicec.report_active_menu", false);
++			bool hdmicec_report_active_menu = eConfigManager::getConfigBoolValue("config.hdmicec.report_active_menu", linuxCEC);
+ 			if (hdmicec_report_active_menu)
+ 			{
+ 				switch (rxmessage.data[0])
+diff --git a/lib/python/Components/HdmiCec.py b/lib/python/Components/HdmiCec.py
+index 7bd5bda..b92a442 100644
+--- a/lib/python/Components/HdmiCec.py
++++ b/lib/python/Components/HdmiCec.py
+@@ -69,7 +69,7 @@ cmdList = {
+ 	}
+ 
+ config.hdmicec = ConfigSubsection()
+-config.hdmicec.enabled = ConfigYesNo(default=False)
++config.hdmicec.enabled = ConfigYesNo(default=os.path.exists("/dev/cec0"))
+ config.hdmicec.control_tv_standby = ConfigYesNo(default=True)
+ config.hdmicec.control_tv_wakeup = ConfigYesNo(default=True)
+ config.hdmicec.report_active_source = ConfigYesNo(default=True)
+@@ -175,7 +175,12 @@ class HdmiCec:
+ 		config.hdmicec.volume_forwarding.addNotifier(self.configVolumeForwarding, initial_call=False)
+ 		config.hdmicec.enabled.addNotifier(self.configVolumeForwarding)
+ 		if config.hdmicec.enabled.value:
+-			if config.hdmicec.report_active_menu.value:
++			if os.path.exists("/dev/cec0"):
++				if config.hdmicec.report_active_source.value:
++					self.sendMessage(0, "sourceactive")
++				if config.hdmicec.report_active_menu.value:
++					self.sendMessage(0, "menuactive")
++			elif config.hdmicec.report_active_menu.value:
+ 				if config.hdmicec.report_active_source.value and NavigationInstance.instance and not NavigationInstance.instance.isRestartUI():
+ 					self.sendMessage(0, "sourceinactive")
+ 				self.sendMessage(0, "menuactive")
+diff --git a/lib/python/Components/SystemInfo.py b/lib/python/Components/SystemInfo.py
+index 633753c..a0ec6fb 100644
+--- a/lib/python/Components/SystemInfo.py
++++ b/lib/python/Components/SystemInfo.py
+@@ -211,7 +211,7 @@ def setBoxInfoItems():
+ 	BoxInfo.setItem("HasHdrType", fileCheck("/proc/stb/video/hdmi_hdrtype"))
+ 	BoxInfo.setItem("HasScaler_sharpness", pathExists("/proc/stb/vmpeg/0/pep_scaler_sharpness"))
+ 	BoxInfo.setItem("HasHDMIin", BoxInfo.getItem("hdmifhdin") or BoxInfo.getItem("hdmihdin"))
+-	BoxInfo.setItem("HasHDMI-CEC", BoxInfo.getItem("hdmi") and fileExists(resolveFilename(SCOPE_PLUGINS, "SystemPlugins/HdmiCEC/plugin.pyc")) and (fileExists("/dev/cec0") or fileExists("/dev/hdmi_cec") or fileExists("/dev/misc/hdmi_cec0")))
++	BoxInfo.setItem("HasHDMI-CEC", BoxInfo.getItem("hdmi") and (fileExists(resolveFilename(SCOPE_PLUGINS, "SystemPlugins/HdmiCEC/plugin.pyc")) or fileExists(resolveFilename(SCOPE_PLUGINS, "SystemPlugins/HdmiCEC/plugin.py"))) and (fileExists("/dev/cec0") or fileExists("/dev/hdmi_cec") or fileExists("/dev/misc/hdmi_cec0")))
+ 	BoxInfo.setItem("HasYPbPr", model in ("dm8000", "et5000", "et6000", "et6500", "et9000", "et9200", "et9500", "et10000", "formuler1", "mbtwinplus", "spycat", "vusolo", "vuduo", "vuduo2", "vuultimo"))
+ 	BoxInfo.setItem("HasScart", model in ("dm8000", "et4000", "et6500", "et8000", "et9000", "et9200", "et9500", "et10000", "formuler1", "hd1100", "hd1200", "hd1265", "hd2400", "vusolo", "vusolo2", "vuduo", "vuduo2", "vuultimo", "vuuno", "xp1000"))
+ 	BoxInfo.setItem("HasSVideo", model in ("dm8000"))
+diff --git a/lib/python/Plugins/SystemPlugins/HdmiCEC/plugin.py b/lib/python/Plugins/SystemPlugins/HdmiCEC/plugin.py
+index 29e71a5..8bf22b0 100644
+--- a/lib/python/Plugins/SystemPlugins/HdmiCEC/plugin.py
++++ b/lib/python/Plugins/SystemPlugins/HdmiCEC/plugin.py
+@@ -124,12 +124,12 @@ def main(session, **kwargs):
+ 
+ def startSetup(menuid):
+ 	# only show in the menu when set to intermediate or higher
+-	if menuid == "video" and config.av.videoport.value == "DVI" and config.usage.setup_level.index >= 1:
++	if menuid == "video" and (path.exists("/dev/cec0") or config.av.videoport.value == "DVI") and config.usage.setup_level.index >= 1:
+ 		return [(_("HDMI-CEC setup"), main, "hdmi_cec_setup", 0)]
+ 	return []
+ 
+ 
+ def Plugins(**kwargs):
+-	if path.exists("/dev/hdmi_cec") or path.exists("/dev/misc/hdmi_cec0"):
++	if path.exists("/dev/cec0") or path.exists("/dev/hdmi_cec") or path.exists("/dev/misc/hdmi_cec0"):
+ 		return [PluginDescriptor(where=PluginDescriptor.WHERE_MENU, fnc=startSetup)]
+ 	return []

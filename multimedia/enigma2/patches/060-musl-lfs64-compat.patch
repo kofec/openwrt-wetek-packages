@@ -1,0 +1,72 @@
+diff --git a/lib/dvb/epgcache.cpp b/lib/dvb/epgcache.cpp
+index eb0e04c..c2da6ae 100644
+--- a/lib/dvb/epgcache.cpp
++++ b/lib/dvb/epgcache.cpp
+@@ -1127,7 +1127,7 @@ void eEPGCache::save()
+ 	eDebug("[eEPGCache] store epg to realpath '%s'", buf);
+ 
+ 	struct statfs s = {};
+-	off64_t tmp;
++	off_t tmp;
+ 	if (statfs(buf, &s) < 0) {
+ 		eDebug("[eEPGCache] statfs %s failed in save: %m", buf);
+ 		fclose(f);
+diff --git a/lib/dvb/metaparser.cpp b/lib/dvb/metaparser.cpp
+index 63dbb3b..f174443 100644
+--- a/lib/dvb/metaparser.cpp
++++ b/lib/dvb/metaparser.cpp
+@@ -30,10 +30,10 @@ static long long fileSize(const std::string &basename)
+ 	long long filesize = 0;
+ 	char buf[16] = {};
+ 	std::string splitname;
+-	struct stat64 s = {};
++	struct stat s = {};
+ 
+ 	/* get filesize */
+-	if (!stat64(basename.c_str(), &s))
++	if (!stat(basename.c_str(), &s))
+ 		filesize = (long long) s.st_size;
+ 	/* handling for old splitted recordings (enigma 1) */
+ 	int slice=1;
+@@ -41,7 +41,7 @@ static long long fileSize(const std::string &basename)
+ 	{
+ 		snprintf(buf, sizeof(buf), ".%03d", slice++);
+ 		splitname = basename + buf;
+-		if (stat64(splitname.c_str(), &s) < 0)
++		if (stat(splitname.c_str(), &s) < 0)
+ 			break;
+ 		filesize += (long long) s.st_size;
+ 	}
+diff --git a/lib/dvb_ci/dvbci.cpp b/lib/dvb_ci/dvbci.cpp
+index 78466c3..2e96efb 100644
+--- a/lib/dvb_ci/dvbci.cpp
++++ b/lib/dvb_ci/dvbci.cpp
+@@ -29,8 +29,13 @@
+ 
+ eDVBCIInterfaces *eDVBCIInterfaces::instance = 0;
+ 
++#ifdef __GLIBC__
+ pthread_mutex_t eDVBCIInterfaces::m_pmt_handler_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+ pthread_mutex_t eDVBCIInterfaces::m_slot_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
++#else
++pthread_mutex_t eDVBCIInterfaces::m_pmt_handler_lock = {{PTHREAD_MUTEX_RECURSIVE}};
++pthread_mutex_t eDVBCIInterfaces::m_slot_lock = {{PTHREAD_MUTEX_RECURSIVE}};
++#endif
+ 
+ eDVBCIInterfaces::eDVBCIInterfaces()
+  : m_messagepump_thread(this,1), m_messagepump_main(eApp,1), m_runTimer(eTimer::create(this))
+diff --git a/lib/gdi/picload.cpp b/lib/gdi/picload.cpp
+index 7c5c5e6..4fd4255 100644
+--- a/lib/gdi/picload.cpp
++++ b/lib/gdi/picload.cpp
+@@ -25,8 +25,8 @@ DEFINE_REF(ePicLoad);
+ 
+ static std::string getSize(const char* file)
+ {
+-	struct stat64 s = {};
+-	if (stat64(file, &s) < 0)
++	struct stat s = {};
++	if (stat(file, &s) < 0)
+ 		return "";
+ 	return std::to_string((long)(s.st_size / 1024)) + " kB";
+ }

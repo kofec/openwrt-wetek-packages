@@ -1,0 +1,12 @@
+<advancedsettings version="1.0">
+  <cache>
+    <buffermode>1</buffermode>
+    <memorysize>33554432</memorysize>
+    <readfactor>4.0</readfactor>
+  </cache>
+  <gui>
+    <!-- Mali-400 MP2: redraw only the changed regions -->
+    <algorithmdirtyregions>3</algorithmdirtyregions>
+  </gui>
+  <loglevel>0</loglevel>
+</advancedsettings>

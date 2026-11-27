@@ -1,0 +1,10 @@
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/DVDStateSerializer.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/DVDStateSerializer.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include <cstdint>
+ #include <string>
+ 
+ namespace tinyxml2

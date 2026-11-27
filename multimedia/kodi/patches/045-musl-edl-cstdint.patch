@@ -1,0 +1,10 @@
+--- a/xbmc/cores/VideoPlayer/Edl.h
++++ b/xbmc/cores/VideoPlayer/Edl.h
+@@ -10,6 +10,7 @@
+ 
+ #include "cores/EdlEdit.h"
+ 
++#include <cstdint>
+ #include <string>
+ #include <vector>
+ 

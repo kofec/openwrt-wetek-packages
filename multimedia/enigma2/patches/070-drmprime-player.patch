@@ -1,0 +1,1518 @@
+diff --git a/configure.ac b/configure.ac
+index 0bdc495..b371791 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -61,6 +61,18 @@ if test "$with_drmfb" = "yes"; then
+ fi
+ AM_CONDITIONAL(HAVE_DRMFB, test "$with_drmfb" = "yes")
+ 
++AC_ARG_WITH(drmprimeplayer,
++	AS_HELP_STRING([--with-drmprimeplayer],[FFmpeg player: V4L2 M2M DRM PRIME video on the DRM overlay plane, ALSA audio]),
++	[with_drmprimeplayer="$withval"],[with_drmprimeplayer="no"])
++if test "$with_drmprimeplayer" = "yes"; then
++	if test "$with_drmfb" != "yes"; then
++		AC_MSG_ERROR([--with-drmprimeplayer needs --with-drmfb])
++	fi
++	PKG_CHECK_MODULES(DRMPRIME, libavformat libavcodec libavutil libswresample alsa libdrm)
++	AC_DEFINE(HAVE_DRMPRIME_PLAYER, 1, [Define to build the FFmpeg DRM PRIME player service])
++fi
++AM_CONDITIONAL(HAVE_DRMPRIME_PLAYER, test "$with_drmprimeplayer" = "yes")
++
+ AC_CHECK_LIB([udfread], [udfread_init])
+ AC_CHECK_LIB([dl], [dlopen], [LIBDL_LIBS="-ldl"], [AC_MSG_ERROR([Could not find libdl])])
+ AC_SUBST(LIBDL_LIBS)
+diff --git a/lib/gdi/fb.cpp b/lib/gdi/fb.cpp
+index c60398d..2c11a86 100644
+--- a/lib/gdi/fb.cpp
++++ b/lib/gdi/fb.cpp
+@@ -387,6 +387,18 @@ uint32_t fbClass::getDrmModeHeight()
+ 	return (instance && instance->m_drm) ? instance->m_drm->mode.vdisplay : 0;
+ }
+ 
++void fbClass::drmLock()
++{
++	if (instance && instance->m_drm)
++		pthread_mutex_lock(&instance->m_drm->lock);
++}
++
++void fbClass::drmUnlock()
++{
++	if (instance && instance->m_drm)
++		pthread_mutex_unlock(&instance->m_drm->lock);
++}
++
+ fbClass::fbClass(const char *fb)
+ {
+ 	(void)fb;
+diff --git a/lib/gdi/fb.h b/lib/gdi/fb.h
+index 648a93a..c781bd1 100644
+--- a/lib/gdi/fb.h
++++ b/lib/gdi/fb.h
+@@ -68,6 +68,9 @@ public:
+ 	static uint32_t getDrmOverlayPlaneId();
+ 	static uint32_t getDrmModeWidth();
+ 	static uint32_t getDrmModeHeight();
++	/* serialise plane updates from other threads with blit() */
++	static void drmLock();
++	static void drmUnlock();
+ #endif
+ #endif
+ 	static fbClass *getInstance();
+diff --git a/lib/service/Makefile.inc b/lib/service/Makefile.inc
+index 0970795..82f28f8 100644
+--- a/lib/service/Makefile.inc
++++ b/lib/service/Makefile.inc
+@@ -1,7 +1,8 @@
+ noinst_LIBRARIES += service/libenigma_service.a
+ 
+ service_libenigma_service_a_CXXFLAGS = \
+-	$(LIBXINE_CFLAGS)
++	$(LIBXINE_CFLAGS) \
++	$(DRMPRIME_CFLAGS)
+ 
+ service_libenigma_service_a_SOURCES = \
+ 	service/event.cpp \
+@@ -38,6 +39,13 @@ serviceinclude_HEADERS = \
+ 	service/servicets.h \
+ 	service/servicewebts.h
+ 
++if HAVE_DRMPRIME_PLAYER
++service_libenigma_service_a_SOURCES += \
++	service/servicedrmprime.cpp
++serviceinclude_HEADERS += \
++	service/servicedrmprime.h
++endif
++
+ if HAVE_LIBXINE
+ service_libenigma_service_a_SOURCES += \
+ 	service/servicexine.cpp
+diff --git a/lib/service/servicedrmprime.cpp b/lib/service/servicedrmprime.cpp
+new file mode 100644
+index 0000000..cbd855b
+--- /dev/null
++++ b/lib/service/servicedrmprime.cpp
+@@ -0,0 +1,1159 @@
++#include <lib/base/eerror.h>
++#include <lib/base/init.h>
++#include <lib/base/init_num.h>
++#include <lib/base/nconfig.h>
++#include <lib/dvb/epgcache.h>
++#include <lib/dvb/volume.h>
++#include <lib/gdi/fb.h>
++#include <lib/service/service.h>
++#include <lib/service/servicedrmprime.h>
++
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <list>
++#include <cstring>
++#include <time.h>
++#include <unistd.h>
++#include <sys/ioctl.h>
++
++#include <alsa/asoundlib.h>
++#include <xf86drm.h>
++#include <xf86drmMode.h>
++
++extern "C" {
++#include <libavcodec/avcodec.h>
++#include <libavformat/avformat.h>
++#include <libavutil/channel_layout.h>
++#include <libavutil/hwcontext_drm.h>
++#include <libavutil/opt.h>
++#include <libswresample/swresample.h>
++}
++
++#ifndef DRM_MODE_FB_MODIFIERS
++#define DRM_MODE_FB_MODIFIERS (1 << 1)
++#endif
++
++static const int kAudioRate = 48000;
++
++static int64_t monotonicUs()
++{
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
++}
++
++static double ptsToSeconds(int64_t pts, double tb)
++{
++	return pts == AV_NOPTS_VALUE ? NAN : (double)pts * tb;
++}
++
++// eDrmPacketQueue
++
++bool eDrmPacketQueue::push(AVPacket *pkt)
++{
++	std::unique_lock<std::mutex> lock(m_mutex);
++	m_cond.wait(lock, [this] { return m_abort || m_queue.size() < m_max; });
++	if (m_abort)
++	{
++		av_packet_free(&pkt);
++		return false;
++	}
++	m_queue.push_back(pkt);
++	m_cond.notify_all();
++	return true;
++}
++
++AVPacket *eDrmPacketQueue::pop()
++{
++	std::unique_lock<std::mutex> lock(m_mutex);
++	m_cond.wait(lock, [this] { return m_abort || !m_queue.empty(); });
++	if (m_abort)
++		return nullptr;
++	AVPacket *pkt = m_queue.front();
++	m_queue.pop_front();
++	m_cond.notify_all();
++	return pkt;
++}
++
++void eDrmPacketQueue::abort()
++{
++	std::lock_guard<std::mutex> lock(m_mutex);
++	m_abort = true;
++	m_cond.notify_all();
++}
++
++void eDrmPacketQueue::flush()
++{
++	std::lock_guard<std::mutex> lock(m_mutex);
++	while (!m_queue.empty())
++	{
++		AVPacket *pkt = m_queue.front();
++		m_queue.pop_front();
++		av_packet_free(&pkt);
++	}
++	m_cond.notify_all();
++}
++
++// eServiceFactoryDrmPrime
++
++eServiceFactoryDrmPrime::eServiceFactoryDrmPrime()
++{
++	ePtr<eServiceCenter> sc;
++	eServiceCenter::getPrivInstance(sc);
++	if (sc)
++	{
++		/* no file extensions: recordings stay with the DVB service */
++		std::list<std::string> extensions;
++		sc->addServiceFactory(eServiceFactoryDrmPrime::id, this, extensions);
++	}
++	m_service_info = new eStaticServiceDrmPrimeInfo();
++}
++
++eServiceFactoryDrmPrime::~eServiceFactoryDrmPrime()
++{
++	ePtr<eServiceCenter> sc;
++	eServiceCenter::getPrivInstance(sc);
++	if (sc)
++		sc->removeServiceFactory(eServiceFactoryDrmPrime::id);
++}
++
++DEFINE_REF(eServiceFactoryDrmPrime)
++
++RESULT eServiceFactoryDrmPrime::play(const eServiceReference &ref, ePtr<iPlayableService> &ptr)
++{
++	ptr = new eServiceDrmPrime(ref, ref.path);
++	return 0;
++}
++
++RESULT eServiceFactoryDrmPrime::record(const eServiceReference &, ePtr<iRecordableService> &ptr)
++{
++	ptr = nullptr;
++	return -1;
++}
++
++RESULT eServiceFactoryDrmPrime::list(const eServiceReference &, ePtr<iListableService> &ptr)
++{
++	ptr = nullptr;
++	return -1;
++}
++
++RESULT eServiceFactoryDrmPrime::info(const eServiceReference &, ePtr<iStaticServiceInformation> &ptr)
++{
++	ptr = m_service_info;
++	return 0;
++}
++
++RESULT eServiceFactoryDrmPrime::offlineOperations(const eServiceReference &, ePtr<iServiceOfflineOperations> &ptr)
++{
++	ptr = nullptr;
++	return -1;
++}
++
++bool eServiceFactoryDrmPrime::getDvbStreamUrl(const eServiceReference &ref, std::string &url)
++{
++	if (!fbClass::getDrmOverlayPlaneId())
++		return false;
++
++	if (!ref.path.empty())
++	{
++		/* stream reference in a bouquet (1:0:1:...:http%3a//...) */
++		if (ref.path.find("://") == std::string::npos)
++			return false;
++		url = ref.path;
++		return true;
++	}
++
++	/* a real local tuner plays through eDVBServicePlay */
++	if (access("/dev/dvb/adapter0/frontend0", F_OK) == 0)
++		return false;
++
++	if (!eConfigManager::getConfigBoolValue("config.usage.remote_fallback_enabled", false))
++		return false;
++
++	std::string base = eConfigManager::getConfigValue("config.usage.remote_fallback");
++	if (base.empty())
++		return false;
++	size_t q = base.find('?');
++	if (q != std::string::npos)
++		base.erase(q);
++	while (!base.empty() && base[base.size() - 1] == '/')
++		base.erase(base.size() - 1);
++
++	char sref[160];
++	snprintf(sref, sizeof(sref), "%d:%d:%X:%X:%X:%X:%X:%X:%X:%X:",
++		ref.type, ref.flags,
++		ref.getData(0), ref.getData(1), ref.getData(2), ref.getData(3),
++		ref.getData(4), ref.getData(5), ref.getData(6), ref.getData(7));
++	url = base + "/" + sref;
++	return true;
++}
++
++iPlayableService *eServiceFactoryDrmPrime::createPlayer(const eServiceReference &ref, const std::string &url)
++{
++	return new eServiceDrmPrime(ref, url);
++}
++
++// eStaticServiceDrmPrimeInfo
++
++DEFINE_REF(eStaticServiceDrmPrimeInfo)
++
++eStaticServiceDrmPrimeInfo::eStaticServiceDrmPrimeInfo()
++{
++}
++
++RESULT eStaticServiceDrmPrimeInfo::getName(const eServiceReference &ref, std::string &name)
++{
++	if (!ref.name.empty())
++		name = ref.name;
++	else
++	{
++		size_t last = ref.path.rfind('/');
++		name = (last != std::string::npos) ? ref.path.substr(last + 1) : ref.path;
++	}
++	return 0;
++}
++
++int eStaticServiceDrmPrimeInfo::getLength(const eServiceReference &)
++{
++	return -1;
++}
++
++// eServiceDrmPrime
++
++DEFINE_REF(eServiceDrmPrime);
++
++eServiceDrmPrime::eServiceDrmPrime(const eServiceReference &ref, const std::string &url):
++	m_ref(ref), m_url(url), m_pump(eApp, 1), m_state(stIdle), m_stop(false),
++	m_threads_running(0),
++	m_fmt(nullptr), m_video_stream(-1), m_vpar(nullptr), m_vtb(0), m_vrate(0),
++	m_audio_index(-1), m_vq(200), m_aq(400),
++	m_clock_valid(false), m_clock_from_audio(false), m_clock_pts(0), m_clock_us(0),
++	m_video_ready(false), m_first_video_pts(NAN),
++	m_width(-1), m_height(-1), m_aspect(-1), m_framerate(-1), m_progressive(-1)
++{
++	CONNECT(m_pump.recv_msg, eServiceDrmPrime::gotMessage);
++	m_epg_timer = eTimer::create(eApp);
++	CONNECT(m_epg_timer->timeout, eServiceDrmPrime::epgTick);
++	eDebug("[eServiceDrmPrime] %s -> %s", m_ref.toString().c_str(), m_url.c_str());
++}
++
++eServiceDrmPrime::~eServiceDrmPrime()
++{
++	if (m_state == stRunning)
++		stop();
++	if (m_vpar)
++		avcodec_parameters_free(&m_vpar);
++	for (auto &a : m_audio)
++		avcodec_parameters_free(&a.par);
++}
++
++RESULT eServiceDrmPrime::connectEvent(const sigc::slot<void(iPlayableService*,int)> &event, ePtr<eConnection> &connection)
++{
++	connection = new eConnection((iPlayableService*)this, m_event.connect(event));
++	return 0;
++}
++
++RESULT eServiceDrmPrime::start()
++{
++	if (m_state != stIdle)
++		return -1;
++	m_state = stRunning;
++	m_stop = false;
++	threadStarted();
++	m_demux_thread = std::thread([this] { demuxThread(); threadDone("demux"); });
++	m_event(this, evStart);
++	m_event(this, evUpdatedEventInfo);
++	m_epg_timer->start(30000, false);
++	return 0;
++}
++
++RESULT eServiceDrmPrime::stop()
++{
++	if (m_state != stRunning)
++		return -1;
++	int64_t t0 = monotonicUs();
++	eDebug("[eServiceDrmPrime] stop");
++	m_epg_timer->stop();
++	m_stop = true;
++	m_vq.abort();
++	m_aq.abort();
++	bool done;
++	{
++		std::unique_lock<std::mutex> lock(m_done_mutex);
++		done = m_done_cv.wait_for(lock, std::chrono::seconds(5), [this] { return m_threads_running == 0; });
++	}
++	if (done)
++	{
++		if (m_demux_thread.joinable())
++			m_demux_thread.join();
++		if (m_video_thread.joinable())
++			m_video_thread.join();
++		if (m_audio_thread.joinable())
++			m_audio_thread.join();
++		eDebug("[eServiceDrmPrime] stopped in %lld ms", (long long)(monotonicUs() - t0) / 1000);
++	}
++	else
++	{
++		/* a worker hangs (most likely in the V4L2 decoder): keep the GUI
++		 * alive, leave the threads and this object behind */
++		eWarning("[eServiceDrmPrime] %d worker thread(s) did not stop within 5 s, detaching", m_threads_running);
++		AddRef();
++		if (m_demux_thread.joinable())
++			m_demux_thread.detach();
++		if (m_video_thread.joinable())
++			m_video_thread.detach();
++		if (m_audio_thread.joinable())
++			m_audio_thread.detach();
++	}
++	m_state = stStopped;
++	m_event(this, evStopped);
++	return 0;
++}
++
++void eServiceDrmPrime::threadStarted()
++{
++	std::lock_guard<std::mutex> lock(m_done_mutex);
++	++m_threads_running;
++}
++
++void eServiceDrmPrime::threadDone(const char *name)
++{
++	eDebug("[eServiceDrmPrime] %s thread done", name);
++	std::lock_guard<std::mutex> lock(m_done_mutex);
++	--m_threads_running;
++	m_done_cv.notify_all();
++}
++
++void eServiceDrmPrime::gotMessage(const int &event)
++{
++	if (m_state == stRunning)
++		m_event(this, event);
++}
++
++void eServiceDrmPrime::epgTick()
++{
++	m_event(this, evUpdatedEventInfo);
++}
++
++RESULT eServiceDrmPrime::info(ePtr<iServiceInformation> &ptr)
++{
++	ptr = this;
++	return 0;
++}
++
++RESULT eServiceDrmPrime::audioTracks(ePtr<iAudioTrackSelection> &ptr)
++{
++	ptr = this;
++	return 0;
++}
++
++RESULT eServiceDrmPrime::getName(std::string &name)
++{
++	if (m_ref.type == eServiceReference::idDVB)
++	{
++		ePtr<iServiceHandler> sc;
++		ePtr<iStaticServiceInformation> sinfo;
++		eServiceCenter::getInstance(sc);
++		if (sc && !sc->info(m_ref, sinfo) && sinfo && !sinfo->getName(m_ref, name) && !name.empty())
++			return 0;
++	}
++	if (!m_ref.name.empty())
++		name = m_ref.name;
++	else
++		name = m_url;
++	return 0;
++}
++
++RESULT eServiceDrmPrime::getEvent(ePtr<eServiceEvent> &evt, int nownext)
++{
++	evt = nullptr;
++	eEPGCache *epg = eEPGCache::getInstance();
++	if (!epg || m_ref.type != eServiceReference::idDVB)
++		return -1;
++	ePtr<eServiceEvent> now;
++	if (epg->lookupEventTime(m_ref, -1, now) < 0 || !now)
++		return -1;
++	if (!nownext)
++	{
++		evt = now;
++		return 0;
++	}
++	return epg->lookupEventTime(m_ref, now->getBeginTime() + now->getDuration(), evt);
++}
++
++int eServiceDrmPrime::getInfo(int w)
++{
++	switch (w)
++	{
++	case sVideoWidth: return m_width;
++	case sVideoHeight: return m_height;
++	case sAspect: return m_aspect;
++	case sFrameRate: return m_framerate;
++	case sProgressive: return m_progressive;
++	case sServiceref:
++	case sProvider:
++		return resIsString;
++	default:
++		return resNA;
++	}
++}
++
++std::string eServiceDrmPrime::getInfoString(int w)
++{
++	switch (w)
++	{
++	case sServiceref:
++		return m_ref.toString();
++	case sProvider:
++		return "DRM PRIME";
++	default:
++		return "";
++	}
++}
++
++int eServiceDrmPrime::getNumberOfTracks()
++{
++	std::lock_guard<std::mutex> lock(m_info_mutex);
++	return (int)m_audio.size();
++}
++
++RESULT eServiceDrmPrime::selectTrack(unsigned int i)
++{
++	{
++		std::lock_guard<std::mutex> lock(m_info_mutex);
++		if (i >= m_audio.size())
++			return -1;
++	}
++	if ((int)i == m_audio_index)
++		return 0;
++	eDebug("[eServiceDrmPrime] select audio track %u", i);
++	m_audio_index = (int)i;
++	m_aq.flush();
++	return 0;
++}
++
++RESULT eServiceDrmPrime::getTrackInfo(struct iAudioTrackInfo &info, unsigned int n)
++{
++	std::lock_guard<std::mutex> lock(m_info_mutex);
++	if (n >= m_audio.size())
++		return -1;
++	info = m_audio[n].info;
++	return 0;
++}
++
++int eServiceDrmPrime::getCurrentTrack()
++{
++	return m_audio_index;
++}
++
++// clock
++
++void eServiceDrmPrime::setClock(double pts)
++{
++	std::lock_guard<std::mutex> lock(m_clock_mutex);
++	m_clock_pts = pts;
++	m_clock_us = monotonicUs();
++	m_clock_valid = true;
++}
++
++bool eServiceDrmPrime::getClock(double &clock)
++{
++	std::lock_guard<std::mutex> lock(m_clock_mutex);
++	if (!m_clock_valid)
++		return false;
++	double elapsed = (monotonicUs() - m_clock_us) / 1000000.0;
++	/* the audio clock is refreshed with every ALSA write; do not run away
++	 * when audio stalls */
++	if (m_clock_from_audio && elapsed > 1.0)
++		elapsed = 1.0;
++	clock = m_clock_pts + elapsed;
++	return true;
++}
++
++// demux
++
++int eServiceDrmPrime::interruptCallback(void *opaque)
++{
++	return static_cast<eServiceDrmPrime *>(opaque)->m_stop ? 1 : 0;
++}
++
++bool eServiceDrmPrime::openInput()
++{
++	m_fmt = avformat_alloc_context();
++	if (!m_fmt)
++		return false;
++	m_fmt->interrupt_callback.callback = interruptCallback;
++	m_fmt->interrupt_callback.opaque = this;
++	m_fmt->probesize = 2 * 1024 * 1024;
++	m_fmt->max_analyze_duration = 2 * AV_TIME_BASE;
++
++	AVDictionary *opts = nullptr;
++	av_dict_set(&opts, "rw_timeout", "10000000", 0);
++	av_dict_set(&opts, "user_agent", "Enigma2 DRM PRIME player", 0);
++	int ret = avformat_open_input(&m_fmt, m_url.c_str(), nullptr, &opts);
++	av_dict_free(&opts);
++	if (ret < 0)
++	{
++		eWarning("[eServiceDrmPrime] cannot open %s: %d", m_url.c_str(), ret);
++		m_fmt = nullptr; /* freed by avformat_open_input */
++		return false;
++	}
++	ret = avformat_find_stream_info(m_fmt, nullptr);
++	if (ret < 0 || m_stop)
++	{
++		eWarning("[eServiceDrmPrime] no stream info: %d", ret);
++		avformat_close_input(&m_fmt);
++		return false;
++	}
++
++	m_video_stream = av_find_best_stream(m_fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
++	int best_audio = av_find_best_stream(m_fmt, AVMEDIA_TYPE_AUDIO, -1, m_video_stream, nullptr, 0);
++
++	std::lock_guard<std::mutex> lock(m_info_mutex);
++	for (unsigned int i = 0; i < m_fmt->nb_streams; ++i)
++	{
++		AVStream *st = m_fmt->streams[i];
++		st->discard = AVDISCARD_ALL;
++		if ((int)i == m_video_stream)
++		{
++			st->discard = AVDISCARD_DEFAULT;
++			m_vpar = avcodec_parameters_alloc();
++			avcodec_parameters_copy(m_vpar, st->codecpar);
++			m_vtb = av_q2d(st->time_base);
++			m_vrate = st->avg_frame_rate.num && st->avg_frame_rate.den ? av_q2d(st->avg_frame_rate) : 0;
++			eDebug("[eServiceDrmPrime] video #%u pid 0x%x %s %dx%d %.2f fps", i, st->id,
++				avcodec_get_name(st->codecpar->codec_id), st->codecpar->width, st->codecpar->height, m_vrate);
++		}
++		else if (st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO && st->codecpar->codec_id != AV_CODEC_ID_NONE)
++		{
++			st->discard = AVDISCARD_DEFAULT;
++			AudioStream a;
++			a.index = (int)i;
++			a.par = avcodec_parameters_alloc();
++			avcodec_parameters_copy(a.par, st->codecpar);
++			a.tb = av_q2d(st->time_base);
++			AVDictionaryEntry *lang = av_dict_get(st->metadata, "language", nullptr, 0);
++			a.info.m_language = lang ? lang->value : "";
++			switch (st->codecpar->codec_id)
++			{
++			case AV_CODEC_ID_AC3: a.info.m_description = "AC3"; break;
++			case AV_CODEC_ID_EAC3: a.info.m_description = "AC3+"; break;
++			case AV_CODEC_ID_AAC: a.info.m_description = "AAC"; break;
++			case AV_CODEC_ID_AAC_LATM: a.info.m_description = "AAC-HE"; break;
++			case AV_CODEC_ID_MP2:
++			case AV_CODEC_ID_MP3: a.info.m_description = "MPEG"; break;
++			default: a.info.m_description = avcodec_get_name(st->codecpar->codec_id); break;
++			}
++			a.info.m_pid = st->id;
++			if ((int)i == best_audio)
++				m_audio_index = (int)m_audio.size();
++			eDebug("[eServiceDrmPrime] audio #%u pid 0x%x %s %s%s", i, st->id, a.info.m_description.c_str(),
++				a.info.m_language.c_str(), (int)i == best_audio ? " (selected)" : "");
++			m_audio.push_back(a);
++		}
++	}
++	if (m_audio_index < 0 && !m_audio.empty())
++		m_audio_index = 0;
++	return true;
++}
++
++void eServiceDrmPrime::demuxThread()
++{
++	if (!openInput())
++	{
++		if (!m_stop)
++			post(evTuneFailed);
++		return;
++	}
++	if (m_stop)
++	{
++		avformat_close_input(&m_fmt);
++		return;
++	}
++
++	if (m_vpar)
++	{
++		threadStarted();
++		m_video_thread = std::thread([this] { videoThread(); threadDone("video"); });
++	}
++	if (!m_audio.empty())
++	{
++		threadStarted();
++		m_audio_thread = std::thread([this] { audioThread(); threadDone("audio"); });
++	}
++	post(evTunedIn);
++	post(evUpdatedInfo);
++
++	AVPacket *pkt = av_packet_alloc();
++	while (!m_stop)
++	{
++		int ret = av_read_frame(m_fmt, pkt);
++		if (ret < 0)
++		{
++			if (ret == AVERROR(EAGAIN))
++			{
++				usleep(10000);
++				continue;
++			}
++			if (!m_stop)
++			{
++				eWarning("[eServiceDrmPrime] read error %d, end of stream", ret);
++				post(evEOF);
++			}
++			break;
++		}
++		int ai = m_audio_index;
++		if (pkt->stream_index == m_video_stream)
++		{
++			AVPacket *p = av_packet_alloc();
++			av_packet_move_ref(p, pkt);
++			if (!m_vq.push(p))
++				break;
++		}
++		else if (ai >= 0 && ai < (int)m_audio.size() && pkt->stream_index == m_audio[ai].index)
++		{
++			AVPacket *p = av_packet_alloc();
++			av_packet_move_ref(p, pkt);
++			if (!m_aq.push(p))
++				break;
++		}
++		else
++			av_packet_unref(pkt);
++	}
++	av_packet_free(&pkt);
++	avformat_close_input(&m_fmt);
++}
++
++// video
++
++static enum AVPixelFormat getFormatDrmPrime(AVCodecContext *, const enum AVPixelFormat *fmts)
++{
++	for (const enum AVPixelFormat *p = fmts; *p != AV_PIX_FMT_NONE; ++p)
++		if (*p == AV_PIX_FMT_DRM_PRIME)
++			return *p;
++	eWarning("[eServiceDrmPrime] decoder does not offer DRM PRIME");
++	return AV_PIX_FMT_NONE;
++}
++
++static const char *v4l2DecoderName(enum AVCodecID id)
++{
++	switch (id)
++	{
++	case AV_CODEC_ID_H264: return "h264_v4l2m2m";
++	case AV_CODEC_ID_MPEG2VIDEO: return "mpeg2_v4l2m2m";
++	case AV_CODEC_ID_MPEG1VIDEO: return "mpeg1_v4l2m2m";
++	case AV_CODEC_ID_MPEG4: return "mpeg4_v4l2m2m";
++	case AV_CODEC_ID_HEVC: return "hevc_v4l2m2m";
++	default: return nullptr;
++	}
++}
++
++void eServiceDrmPrime::videoThread()
++{
++	const char *name = v4l2DecoderName(m_vpar->codec_id);
++	const AVCodec *codec = name ? avcodec_find_decoder_by_name(name) : nullptr;
++	if (!codec)
++	{
++		eWarning("[eServiceDrmPrime] no V4L2 decoder for %s", avcodec_get_name(m_vpar->codec_id));
++		m_video_ready = true;
++		while (AVPacket *pkt = m_vq.pop())
++			av_packet_free(&pkt);
++		return;
++	}
++	AVCodecContext *ctx = avcodec_alloc_context3(codec);
++	avcodec_parameters_to_context(ctx, m_vpar);
++	ctx->pkt_timebase = av_d2q(m_vtb, 1 << 30);
++	ctx->pix_fmt = AV_PIX_FMT_DRM_PRIME;
++	ctx->get_format = getFormatDrmPrime;
++	int ret = avcodec_open2(ctx, codec, nullptr);
++	if (ret < 0)
++	{
++		eWarning("[eServiceDrmPrime] cannot open %s: %d", name, ret);
++		avcodec_free_context(&ctx);
++		m_video_ready = true;
++		while (AVPacket *pkt = m_vq.pop())
++			av_packet_free(&pkt);
++		return;
++	}
++	eDebug("[eServiceDrmPrime] video decoder %s", name);
++
++	AVFrame *frame = av_frame_alloc();
++	while (!m_stop)
++	{
++		AVPacket *pkt = m_vq.pop();
++		if (!pkt)
++			break;
++		for (int tries = 0; !m_stop; ++tries)
++		{
++			ret = avcodec_send_packet(ctx, pkt);
++			if (ret != AVERROR(EAGAIN))
++				break;
++			int r = receiveAndShow(ctx, frame);
++			if (r == AVERROR(EAGAIN))
++				usleep(2000);
++			else if (r < 0 || tries > 500)
++				break;
++		}
++		av_packet_free(&pkt);
++		if (ret < 0 && ret != AVERROR(EAGAIN))
++			eDebug("[eServiceDrmPrime] send_packet: %d", ret);
++		while (!m_stop && receiveAndShow(ctx, frame) == 0)
++			;
++	}
++	eDebug("[eServiceDrmPrime] video: hiding plane");
++	hideVideo();
++	av_frame_free(&frame);
++	eDebug("[eServiceDrmPrime] video: closing decoder");
++	avcodec_free_context(&ctx);
++	eDebug("[eServiceDrmPrime] video: decoder closed");
++}
++
++int eServiceDrmPrime::receiveAndShow(AVCodecContext *ctx, AVFrame *frame)
++{
++	int ret = avcodec_receive_frame(ctx, frame);
++	if (ret < 0)
++		return ret;
++	double pts = ptsToSeconds(frame->best_effort_timestamp, m_vtb);
++	if (!m_video_ready)
++	{
++		m_first_video_pts = pts;
++		m_video_ready = true;
++		eDebug("[eServiceDrmPrime] first video frame pts %.3f", pts);
++	}
++	if (frame->format != AV_PIX_FMT_DRM_PRIME)
++	{
++		eWarning("[eServiceDrmPrime] frame is not DRM PRIME (%d)", frame->format);
++		av_frame_unref(frame);
++		return 0;
++	}
++	if (waitForPts(pts))
++		showFrame(frame);
++	av_frame_unref(frame);
++	return 0;
++}
++
++bool eServiceDrmPrime::waitForPts(double pts)
++{
++	if (std::isnan(pts))
++		return true;
++	int64_t audio_deadline = monotonicUs() + 2000000;
++	for (;;)
++	{
++		if (m_stop)
++			return false;
++		double clock;
++		if (!getClock(clock))
++		{
++			if (m_audio_index >= 0 && monotonicUs() < audio_deadline)
++			{
++				usleep(5000);
++				continue;
++			}
++			/* no audio: video is the master clock */
++			std::lock_guard<std::mutex> lock(m_clock_mutex);
++			if (!m_clock_valid)
++			{
++				m_clock_pts = pts;
++				m_clock_us = monotonicUs();
++				m_clock_valid = true;
++				m_clock_from_audio = false;
++			}
++			return true;
++		}
++		double diff = pts - clock;
++		if (diff > 3.0 || diff < -3.0)
++		{
++			/* discontinuity: show it, the audio clock will follow */
++			if (!m_clock_from_audio)
++				setClock(pts);
++			return true;
++		}
++		if (diff < -0.25)
++			return false; /* late, drop */
++		if (diff <= 0.004)
++			return true;
++		usleep((useconds_t)((diff > 0.05 ? 0.05 : diff) * 1000000));
++	}
++}
++
++void eServiceDrmPrime::updateVideoInfo(const AVFrame *frame)
++{
++	bool size_changed = frame->width != m_width || frame->height != m_height;
++	int progressive = (frame->flags & AV_FRAME_FLAG_INTERLACED) ? 0 : 1;
++	bool prog_changed = progressive != m_progressive;
++	if (size_changed)
++	{
++		AVRational sar = frame->sample_aspect_ratio;
++		double dar = (double)frame->width / frame->height;
++		if (sar.num > 0 && sar.den > 0)
++			dar *= av_q2d(sar);
++		m_width = frame->width;
++		m_height = frame->height;
++		m_aspect = dar > 1.55 ? 3 : 2; /* MPEG codes: 2 = 4:3, 3 = 16:9 */
++		m_framerate = m_vrate > 0 ? (int)(m_vrate * 1000 + 0.5) : -1;
++		eDebug("[eServiceDrmPrime] video %dx%d dar %.3f %s", frame->width, frame->height, dar,
++			progressive ? "progressive" : "interlaced");
++	}
++	m_progressive = progressive;
++	if (size_changed)
++	{
++		post(evVideoSizeChanged);
++		post(evVideoFramerateChanged);
++	}
++	if (prog_changed)
++		post(evVideoProgressiveChanged);
++}
++
++void eServiceDrmPrime::showFrame(AVFrame *frame)
++{
++	int fd = fbClass::getDrmFd();
++	uint32_t plane = fbClass::getDrmOverlayPlaneId();
++	uint32_t crtc = fbClass::getDrmCrtcId();
++	const AVDRMFrameDescriptor *desc = reinterpret_cast<const AVDRMFrameDescriptor *>(frame->data[0]);
++	if (fd < 0 || !plane || !crtc || !desc || desc->nb_layers < 1)
++		return;
++
++	updateVideoInfo(frame);
++
++	ShownFrame s;
++	uint32_t obj_handles[AV_DRM_MAX_PLANES] = {0};
++	for (int i = 0; i < desc->nb_objects && i < AV_DRM_MAX_PLANES; ++i)
++	{
++		if (drmPrimeFDToHandle(fd, desc->objects[i].fd, &obj_handles[i]))
++		{
++			eWarning("[eServiceDrmPrime] PrimeFDToHandle: %m");
++			for (int j = 0; j < i; ++j)
++			{
++				struct drm_gem_close gc = {};
++				gc.handle = obj_handles[j];
++				ioctl(fd, DRM_IOCTL_GEM_CLOSE, &gc);
++			}
++			return;
++		}
++	}
++	const AVDRMLayerDescriptor &layer = desc->layers[0];
++	uint32_t pitches[4] = {0, 0, 0, 0}, offsets[4] = {0, 0, 0, 0};
++	uint64_t modifiers[4] = {0, 0, 0, 0};
++	for (int p = 0; p < layer.nb_planes && p < 4; ++p)
++	{
++		int obj = layer.planes[p].object_index;
++		s.handles[p] = obj_handles[obj];
++		pitches[p] = (uint32_t)layer.planes[p].pitch;
++		offsets[p] = (uint32_t)layer.planes[p].offset;
++		modifiers[p] = desc->objects[obj].format_modifier;
++	}
++	int w = frame->width, h = frame->height;
++	if (drmModeAddFB2WithModifiers(fd, w, h, layer.format, s.handles, pitches, offsets, modifiers,
++		&s.fb_id, DRM_MODE_FB_MODIFIERS))
++	{
++		eWarning("[eServiceDrmPrime] AddFB2 %dx%d fmt %08x mod %llx: %m", w, h, layer.format,
++			(unsigned long long)modifiers[0]);
++		for (int i = 0; i < desc->nb_objects && i < AV_DRM_MAX_PLANES; ++i)
++		{
++			struct drm_gem_close gc = {};
++			gc.handle = obj_handles[i];
++			ioctl(fd, DRM_IOCTL_GEM_CLOSE, &gc);
++		}
++		return;
++	}
++
++	/* fit the picture into the screen, keeping the display aspect */
++	uint32_t sw = fbClass::getDrmModeWidth(), sh = fbClass::getDrmModeHeight();
++	double dar = (double)w / h;
++	if (frame->sample_aspect_ratio.num > 0 && frame->sample_aspect_ratio.den > 0)
++		dar *= av_q2d(frame->sample_aspect_ratio);
++	uint32_t dw = sw, dh = sh;
++	if (dar > (double)sw / sh)
++		dh = ((uint32_t)(sw / dar + 0.5)) & ~1u;
++	else
++		dw = ((uint32_t)(sh * dar + 0.5)) & ~1u;
++	int dx = (int)(sw - dw) / 2, dy = (int)(sh - dh) / 2;
++
++	fbClass::drmLock();
++	int ret = drmModeSetPlane(fd, plane, crtc, s.fb_id, 0, dx, dy, dw, dh,
++		0, 0, (uint32_t)w << 16, (uint32_t)h << 16);
++	fbClass::drmUnlock();
++	if (ret)
++	{
++		eWarning("[eServiceDrmPrime] SetPlane: %m");
++		drmModeRmFB(fd, s.fb_id);
++		for (int i = 0; i < desc->nb_objects && i < AV_DRM_MAX_PLANES; ++i)
++		{
++			struct drm_gem_close gc = {};
++			gc.handle = obj_handles[i];
++			ioctl(fd, DRM_IOCTL_GEM_CLOSE, &gc);
++		}
++		return;
++	}
++
++	/* keep the frame (and with it the V4L2 buffer) until two newer frames
++	 * were shown: VD1 latches the address in the vsync interrupt */
++	s.frame = av_frame_clone(frame);
++	releaseShown(m_shown[1]);
++	m_shown[1] = m_shown[0];
++	m_shown[0] = s;
++}
++
++void eServiceDrmPrime::releaseShown(ShownFrame &s)
++{
++	int fd = fbClass::getDrmFd();
++	if (fd >= 0)
++	{
++		if (s.fb_id)
++			drmModeRmFB(fd, s.fb_id);
++		for (int i = 0; i < 4; ++i)
++		{
++			if (!s.handles[i])
++				continue;
++			bool dup = false;
++			for (int j = 0; j < i; ++j)
++				dup = dup || s.handles[j] == s.handles[i];
++			if (dup)
++				continue;
++			/* a newer frame may have imported the same buffer object */
++			bool in_use = false;
++			for (const ShownFrame &o : m_shown)
++				if (&o != &s)
++					for (int k = 0; k < 4; ++k)
++						in_use = in_use || o.handles[k] == s.handles[i];
++			if (in_use)
++				continue;
++			struct drm_gem_close gc = {};
++			gc.handle = s.handles[i];
++			ioctl(fd, DRM_IOCTL_GEM_CLOSE, &gc);
++		}
++	}
++	if (s.frame)
++		av_frame_free(&s.frame);
++	s = ShownFrame();
++}
++
++void eServiceDrmPrime::hideVideo()
++{
++	int fd = fbClass::getDrmFd();
++	uint32_t plane = fbClass::getDrmOverlayPlaneId();
++	uint32_t crtc = fbClass::getDrmCrtcId();
++	if (fd >= 0 && plane && crtc && m_shown[0].fb_id)
++	{
++		fbClass::drmLock();
++		drmModeSetPlane(fd, plane, crtc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
++		fbClass::drmUnlock();
++	}
++	releaseShown(m_shown[1]);
++	releaseShown(m_shown[0]);
++}
++
++// audio
++
++static int16_t scaleSample(int16_t s, int gain_q15)
++{
++	return (int16_t)(((int32_t)s * gain_q15) >> 15);
++}
++
++void eServiceDrmPrime::audioThread()
++{
++	const char *dev = getenv("ENIGMA_ALSA_PCM");
++	if (!dev || !*dev)
++		dev = "wetekhdmi";
++	snd_pcm_t *pcm = nullptr;
++	int err = snd_pcm_open(&pcm, dev, SND_PCM_STREAM_PLAYBACK, 0);
++	if (err >= 0)
++		err = snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED,
++			2, kAudioRate, 1, 200000);
++	if (err < 0)
++	{
++		eWarning("[eServiceDrmPrime] ALSA %s: %s", dev, snd_strerror(err));
++		if (pcm)
++			snd_pcm_close(pcm);
++		pcm = nullptr;
++	}
++
++	AVCodecContext *ctx = nullptr;
++	int ctx_stream = -1;
++	double tb = 0;
++	SwrContext *swr = nullptr;
++	int swr_rate = 0, swr_fmt = -1;
++	AVChannelLayout swr_layout = {};
++	AVChannelLayout stereo = {};
++	av_channel_layout_default(&stereo, 2);
++	AVFrame *frame = av_frame_alloc();
++	std::vector<int16_t> buf;
++	double next_pts = NAN;
++	bool started = false;
++	int64_t start_deadline = 0;
++
++	while (!m_stop)
++	{
++		AVPacket *pkt = m_aq.pop();
++		if (!pkt)
++			break;
++		if (pkt->stream_index != ctx_stream)
++		{
++			avcodec_free_context(&ctx);
++			ctx_stream = -1;
++			AVCodecParameters *par = nullptr;
++			{
++				std::lock_guard<std::mutex> lock(m_info_mutex);
++				for (auto &a : m_audio)
++					if (a.index == pkt->stream_index)
++					{
++						par = a.par;
++						tb = a.tb;
++					}
++			}
++			const AVCodec *codec = par ? avcodec_find_decoder(par->codec_id) : nullptr;
++			if (codec)
++			{
++				ctx = avcodec_alloc_context3(codec);
++				avcodec_parameters_to_context(ctx, par);
++				ctx->pkt_timebase = av_d2q(tb, 1 << 30);
++				if (avcodec_open2(ctx, codec, nullptr) < 0)
++					avcodec_free_context(&ctx);
++				else
++				{
++					ctx_stream = pkt->stream_index;
++					eDebug("[eServiceDrmPrime] audio decoder %s", codec->name);
++				}
++			}
++			next_pts = NAN;
++		}
++		if (!ctx)
++		{
++			av_packet_free(&pkt);
++			continue;
++		}
++		avcodec_send_packet(ctx, pkt);
++		av_packet_free(&pkt);
++
++		while (!m_stop && avcodec_receive_frame(ctx, frame) == 0)
++		{
++			double pts = ptsToSeconds(frame->best_effort_timestamp, tb);
++			if (std::isnan(pts))
++				pts = next_pts;
++			double dur = frame->sample_rate > 0 ? (double)frame->nb_samples / frame->sample_rate : 0;
++			if (!std::isnan(pts))
++				next_pts = pts + dur;
++
++			if (!started)
++			{
++				/* start together with the picture */
++				if (!start_deadline)
++					start_deadline = monotonicUs() + 2000000;
++				while (!m_stop && m_video_stream >= 0 && !m_video_ready && monotonicUs() < start_deadline)
++					usleep(5000);
++				double first_video = m_first_video_pts;
++				if (m_video_ready && !std::isnan(first_video) && !std::isnan(pts) && pts + dur < first_video &&
++					first_video - pts < 5.0)
++				{
++					av_frame_unref(frame);
++					continue;
++				}
++				started = true;
++				eDebug("[eServiceDrmPrime] audio starts at pts %.3f (video %.3f)", pts, first_video);
++			}
++
++			if (!swr || frame->sample_rate != swr_rate || frame->format != swr_fmt ||
++				av_channel_layout_compare(&frame->ch_layout, &swr_layout))
++			{
++				swr_free(&swr);
++				av_channel_layout_uninit(&swr_layout);
++				if (swr_alloc_set_opts2(&swr, &stereo, AV_SAMPLE_FMT_S16, kAudioRate,
++					&frame->ch_layout, (enum AVSampleFormat)frame->format, frame->sample_rate, 0, nullptr) < 0 ||
++					swr_init(swr) < 0)
++				{
++					eWarning("[eServiceDrmPrime] cannot set up resampler");
++					swr_free(&swr);
++					av_frame_unref(frame);
++					continue;
++				}
++				swr_rate = frame->sample_rate;
++				swr_fmt = frame->format;
++				av_channel_layout_copy(&swr_layout, &frame->ch_layout);
++			}
++
++			int out_max = swr_get_out_samples(swr, frame->nb_samples);
++			if (out_max <= 0)
++			{
++				av_frame_unref(frame);
++				continue;
++			}
++			buf.resize((size_t)out_max * 2);
++			uint8_t *out[1] = { reinterpret_cast<uint8_t *>(buf.data()) };
++			int n = swr_convert(swr, out, out_max, (const uint8_t **)frame->extended_data, frame->nb_samples);
++			av_frame_unref(frame);
++			if (n <= 0)
++				continue;
++
++			eDVBVolumecontrol *vc = eDVBVolumecontrol::getInstance();
++			int vol = vc ? vc->getVolume() : 100;
++			if (vc && vc->isMuted())
++				vol = 0;
++			if (vol < 100)
++			{
++				/* roughly logarithmic: square of the linear step */
++				int gain = (int)((vol / 100.0) * (vol / 100.0) * 32768.0);
++				for (int i = 0; i < n * 2; ++i)
++					buf[i] = scaleSample(buf[i], gain);
++			}
++
++			if (!pcm)
++			{
++				/* no sound device: keep the clock running at real time */
++				if (!std::isnan(pts))
++				{
++					std::lock_guard<std::mutex> lock(m_clock_mutex);
++					m_clock_from_audio = false;
++				}
++				usleep((useconds_t)(n * 1000000LL / kAudioRate));
++				if (!std::isnan(pts))
++					setClock(pts + dur);
++				continue;
++			}
++
++			const int16_t *p = buf.data();
++			int left = n;
++			while (left > 0 && !m_stop)
++			{
++				snd_pcm_sframes_t w = snd_pcm_writei(pcm, p, left);
++				if (w < 0)
++				{
++					w = snd_pcm_recover(pcm, (int)w, 1);
++					if (w < 0)
++					{
++						eWarning("[eServiceDrmPrime] ALSA write: %s", snd_strerror((int)w));
++						break;
++					}
++					continue;
++				}
++				p += w * 2;
++				left -= (int)w;
++			}
++			if (!std::isnan(pts))
++			{
++				snd_pcm_sframes_t delay = 0;
++				if (snd_pcm_delay(pcm, &delay) < 0 || delay < 0)
++					delay = 0;
++				{
++					std::lock_guard<std::mutex> lock(m_clock_mutex);
++					m_clock_from_audio = true;
++				}
++				setClock(pts + dur - (double)delay / kAudioRate);
++			}
++		}
++	}
++
++	if (pcm)
++	{
++		snd_pcm_drop(pcm);
++		snd_pcm_close(pcm);
++	}
++	swr_free(&swr);
++	av_channel_layout_uninit(&swr_layout);
++	av_frame_free(&frame);
++	avcodec_free_context(&ctx);
++	eDebug("[eServiceDrmPrime] audio thread done");
++}
++
++eAutoInitPtr<eServiceFactoryDrmPrime> init_eServiceFactoryDrmPrime(eAutoInitNumbers::service + 1, "eServiceFactoryDrmPrime");
+diff --git a/lib/service/servicedrmprime.h b/lib/service/servicedrmprime.h
+new file mode 100644
+index 0000000..281fa38
+--- /dev/null
++++ b/lib/service/servicedrmprime.h
+@@ -0,0 +1,214 @@
++#ifndef __servicedrmprime_h
++#define __servicedrmprime_h
++
++/*
++ * FFmpeg DRM PRIME player for boxes without DVB decoder devices (WeTek Play 1
++ * on mainline Linux): demux with libavformat, decode video with a V4L2 M2M
++ * decoder that hands out DRM PRIME buffers, show them on the DRM overlay
++ * plane (VD1) under the OSD, decode audio in software to ALSA.
++ *
++ * Plays enigma2 stream URLs (fallback tuner, 1:0:...:http%3a//... and
++ * 4097 references).
++ */
++
++#include <lib/base/ebase.h>
++#include <lib/base/message.h>
++#include <lib/service/iservice.h>
++
++#include <atomic>
++#include <condition_variable>
++#include <deque>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <vector>
++
++struct AVFormatContext;
++struct AVCodecContext;
++struct AVCodecParameters;
++struct AVPacket;
++struct AVFrame;
++
++class eStaticServiceDrmPrimeInfo;
++
++class eServiceFactoryDrmPrime: public iServiceHandler
++{
++	DECLARE_REF(eServiceFactoryDrmPrime);
++public:
++	eServiceFactoryDrmPrime();
++	virtual ~eServiceFactoryDrmPrime();
++	enum { id = 4097 };
++
++	RESULT play(const eServiceReference &, ePtr<iPlayableService> &ptr);
++	RESULT record(const eServiceReference &, ePtr<iRecordableService> &ptr);
++	RESULT list(const eServiceReference &, ePtr<iListableService> &ptr);
++	RESULT info(const eServiceReference &, ePtr<iStaticServiceInformation> &ptr);
++	RESULT offlineOperations(const eServiceReference &, ePtr<iServiceOfflineOperations> &ptr);
++
++	/* For DVB references: true (and the stream URL) when this player should
++	 * play the service instead of eDVBServicePlay. */
++	static bool getDvbStreamUrl(const eServiceReference &ref, std::string &url);
++	static iPlayableService *createPlayer(const eServiceReference &ref, const std::string &url);
++private:
++	ePtr<eStaticServiceDrmPrimeInfo> m_service_info;
++};
++
++class eStaticServiceDrmPrimeInfo: public iStaticServiceInformation
++{
++	DECLARE_REF(eStaticServiceDrmPrimeInfo);
++	friend class eServiceFactoryDrmPrime;
++	eStaticServiceDrmPrimeInfo();
++public:
++	RESULT getName(const eServiceReference &ref, std::string &name);
++	int getLength(const eServiceReference &ref);
++	int isPlayable(const eServiceReference &ref, const eServiceReference &ignore, bool simulate) { return 1; }
++};
++
++class eDrmPacketQueue
++{
++public:
++	explicit eDrmPacketQueue(size_t max): m_max(max) {}
++	~eDrmPacketQueue() { flush(); }
++	bool push(AVPacket *pkt); /* takes ownership, false when aborted */
++	AVPacket *pop(); /* blocks, nullptr when aborted */
++	void abort();
++	void flush();
++private:
++	std::mutex m_mutex;
++	std::condition_variable m_cond;
++	std::deque<AVPacket *> m_queue;
++	size_t m_max;
++	bool m_abort = false;
++};
++
++class eServiceDrmPrime: public iPlayableService, public iServiceInformation,
++	public iAudioTrackSelection, public sigc::trackable
++{
++	DECLARE_REF(eServiceDrmPrime);
++public:
++	eServiceDrmPrime(const eServiceReference &ref, const std::string &url);
++	virtual ~eServiceDrmPrime();
++
++		// iPlayableService
++	RESULT connectEvent(const sigc::slot<void(iPlayableService*,int)> &event, ePtr<eConnection> &connection);
++	RESULT start();
++	RESULT stop();
++	RESULT setTarget(int target, bool noaudio = false) { return -1; }
++	RESULT info(ePtr<iServiceInformation> &ptr);
++	RESULT audioTracks(ePtr<iAudioTrackSelection> &ptr);
++
++	RESULT seek(ePtr<iSeekableService> &ptr) { ptr = nullptr; return -1; }
++	RESULT pause(ePtr<iPauseableService> &ptr) { ptr = nullptr; return -1; }
++	RESULT audioChannel(ePtr<iAudioChannelSelection> &ptr) { ptr = nullptr; return -1; }
++	RESULT subServices(ePtr<iSubserviceList> &ptr) { ptr = nullptr; return -1; }
++	RESULT frontendInfo(ePtr<iFrontendInformation> &ptr) { ptr = nullptr; return -1; }
++	RESULT timeshift(ePtr<iTimeshiftService> &ptr) { ptr = nullptr; return -1; }
++	RESULT tap(ePtr<iTapService> &ptr) { ptr = nullptr; return -1; }
++	RESULT cueSheet(ePtr<iCueSheet> &ptr) { ptr = nullptr; return -1; }
++	RESULT subtitle(ePtr<iSubtitleOutput> &ptr) { ptr = nullptr; return -1; }
++	RESULT audioDelay(ePtr<iAudioDelay> &ptr) { ptr = nullptr; return -1; }
++	RESULT rdsDecoder(ePtr<iRdsDecoder> &ptr) { ptr = nullptr; return -1; }
++	RESULT stream(ePtr<iStreamableService> &ptr) { ptr = nullptr; return -1; }
++	RESULT streamed(ePtr<iStreamedService> &ptr) { ptr = nullptr; return -1; }
++	RESULT keys(ePtr<iServiceKeys> &ptr) { ptr = nullptr; return -1; }
++	void setQpipMode(bool value, bool audio) { }
++
++		// iServiceInformation
++	RESULT getName(std::string &name);
++	RESULT getEvent(ePtr<eServiceEvent> &evt, int nownext);
++	int getInfo(int w);
++	std::string getInfoString(int w);
++
++		// iAudioTrackSelection
++	int getNumberOfTracks();
++	RESULT selectTrack(unsigned int i);
++	RESULT getTrackInfo(struct iAudioTrackInfo &info, unsigned int n);
++	int getCurrentTrack();
++
++private:
++	struct ShownFrame
++	{
++		AVFrame *frame = nullptr;
++		uint32_t fb_id = 0;
++		uint32_t handles[4] = {0, 0, 0, 0};
++	};
++
++	static int interruptCallback(void *opaque);
++
++	void demuxThread();
++	void videoThread();
++	void audioThread();
++	void threadStarted();
++	void threadDone(const char *name);
++
++	bool openInput();
++	int receiveAndShow(AVCodecContext *ctx, AVFrame *frame);
++	bool waitForPts(double pts);
++	void showFrame(AVFrame *frame);
++	void releaseShown(ShownFrame &s);
++	void hideVideo();
++	void updateVideoInfo(const AVFrame *frame);
++
++	void setClock(double pts);
++	bool getClock(double &clock);
++
++	void post(int event) { m_pump.send(event); }
++	void gotMessage(const int &event);
++	void epgTick();
++
++	eServiceReference m_ref;
++	std::string m_url;
++	sigc::signal<void(iPlayableService*,int)> m_event;
++	eFixedMessagePump<int> m_pump;
++	ePtr<eTimer> m_epg_timer;
++
++	enum { stIdle, stRunning, stStopped };
++	int m_state;
++	std::atomic<bool> m_stop;
++
++	std::thread m_demux_thread;
++	std::thread m_video_thread;
++	std::thread m_audio_thread;
++
++	/* stop() waits for the workers with a timeout: a worker stuck in the
++	 * kernel decoder must not freeze the GUI */
++	std::mutex m_done_mutex;
++	std::condition_variable m_done_cv;
++	int m_threads_running;
++
++	AVFormatContext *m_fmt;
++	int m_video_stream;
++	AVCodecParameters *m_vpar;
++	double m_vtb;
++	double m_vrate;
++
++	struct AudioStream
++	{
++		int index;
++		AVCodecParameters *par;
++		double tb;
++		iAudioTrackInfo info;
++	};
++	std::mutex m_info_mutex;
++	std::vector<AudioStream> m_audio;
++	std::atomic<int> m_audio_index; /* index into m_audio, -1 = none */
++
++	eDrmPacketQueue m_vq;
++	eDrmPacketQueue m_aq;
++
++	/* clock: m_clock_pts was being played at m_clock_us (monotonic) */
++	std::mutex m_clock_mutex;
++	bool m_clock_valid;
++	bool m_clock_from_audio;
++	double m_clock_pts;
++	int64_t m_clock_us;
++
++	std::atomic<bool> m_video_ready;
++	std::atomic<double> m_first_video_pts;
++
++	std::atomic<int> m_width, m_height, m_aspect, m_framerate, m_progressive;
++
++	ShownFrame m_shown[2]; /* [0] on screen, [1] previous (still latched) */
++};
++
++#endif
+diff --git a/lib/service/servicedvb.cpp b/lib/service/servicedvb.cpp
+index 9c4170f..53100b8 100644
+--- a/lib/service/servicedvb.cpp
++++ b/lib/service/servicedvb.cpp
+@@ -3,6 +3,9 @@
+ #include <lib/base/object.h>
+ #include <string>
+ #include <lib/service/servicedvb.h>
++#ifdef HAVE_DRMPRIME_PLAYER
++#include <lib/service/servicedrmprime.h>
++#endif
+ #include <lib/service/service.h>
+ #include <lib/dvb/csasession.h>
+ #include <lib/dvb/csaengine.h>
+@@ -936,6 +939,18 @@ RESULT eDVBServiceList::setListName(const std::string &name)
+ 
+ RESULT eServiceFactoryDVB::play(const eServiceReference &ref, ePtr<iPlayableService> &ptr)
+ {
++#ifdef HAVE_DRMPRIME_PLAYER
++	{
++		/* no DVB decoder devices: streams and the fallback tuner play
++		   through the FFmpeg DRM PRIME player */
++		std::string url;
++		if (eServiceFactoryDrmPrime::getDvbStreamUrl(ref, url))
++		{
++			ptr = eServiceFactoryDrmPrime::createPlayer(ref, url);
++			return 0;
++		}
++	}
++#endif
+ 	ePtr<eDVBService> service;
+ 	int r = lookupService(service, ref);
+ 	if (r)
+diff --git a/main/Makefile.am b/main/Makefile.am
+index f0f4f5a..bb0ffd0 100644
+--- a/main/Makefile.am
++++ b/main/Makefile.am
+@@ -39,6 +39,7 @@ enigma2_LDADD = \
+ 	@LIBJPEG_LIBS@ \
+ 	@LIBSDL_LIBS@ \
+ 	@LIBDRM_LIBS@ \
++	@DRMPRIME_LIBS@ \
+ 	@LIBXINE_LIBS@ \
+ 	@PTHREAD_LIBS@ \
+ 	@PYTHON_LIBS@ \

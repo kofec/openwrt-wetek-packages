@@ -1,0 +1,10 @@
+--- a/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayStateSerializer.h
++++ b/xbmc/cores/VideoPlayer/DVDInputStreams/BlurayStateSerializer.h
+@@ -8,6 +8,7 @@
+ 
+ #pragma once
+ 
++#include <cstdint>
+ #include <string>
+ 
+ /*! \brief Pod structure which represents the current Bluray state */

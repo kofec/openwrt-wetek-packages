@@ -1,0 +1,66 @@
+--- a/xbmc/platform/posix/PlatformDefs.h
++++ b/xbmc/platform/posix/PlatformDefs.h
+@@ -105,12 +105,12 @@
+ #define _O_RDONLY O_RDONLY
+ #define _O_WRONLY O_WRONLY
+ 
+-#if defined(TARGET_DARWIN) || defined(TARGET_FREEBSD)
++#if defined(TARGET_DARWIN) || defined(TARGET_FREEBSD) || !defined(__GLIBC__)
+   #define stat64 stat
+   #define __stat64 stat
+   #define fstat64 fstat
+   typedef int64_t off64_t;
+-  #if defined(TARGET_FREEBSD)
++  #if defined(TARGET_FREEBSD) || !defined(__GLIBC__)
+     #define statfs64 statfs
+   #endif
+ #else
+--- a/xbmc/cores/DllLoader/exports/emu_msvcrt.h
++++ b/xbmc/cores/DllLoader/exports/emu_msvcrt.h
+@@ -17,7 +17,7 @@
+ #define _onexit_t void*
+ #endif
+ 
+-#if defined(TARGET_DARWIN) || defined(TARGET_FREEBSD) || defined(TARGET_ANDROID)
++#if defined(TARGET_DARWIN) || defined(TARGET_FREEBSD) || defined(TARGET_ANDROID) || !defined(__GLIBC__)
+ typedef off_t __off_t;
+ typedef int64_t off64_t;
+ typedef off64_t __off64_t;
+--- a/xbmc/cores/DllLoader/exports/emu_msvcrt.cpp
++++ b/xbmc/cores/DllLoader/exports/emu_msvcrt.cpp
+@@ -1486,6 +1486,8 @@
+     ret = dll_fgetpos64(stream, &tmpPos);
+ #if !defined(TARGET_POSIX) || defined(TARGET_DARWIN) || defined(TARGET_FREEBSD) || defined(TARGET_ANDROID)
+     *pos = (fpos_t)tmpPos;
++#elif !defined(__GLIBC__)
++    pos->__lldata = tmpPos.__lldata;
+ #else
+     pos->__pos = (off_t)tmpPos.__pos;
+ #endif
+@@ -1499,6 +1501,8 @@
+     {
+ #if !defined(TARGET_POSIX) || defined(TARGET_DARWIN) || defined(TARGET_FREEBSD) || defined(TARGET_ANDROID)
+       *pos = pFile->GetPosition();
++#elif !defined(__GLIBC__)
++      pos->__lldata = pFile->GetPosition();
+ #else
+       pos->__pos = pFile->GetPosition();
+ #endif
+@@ -1515,6 +1519,8 @@
+     {
+ #if !defined(TARGET_POSIX) || defined(TARGET_DARWIN) || defined(TARGET_FREEBSD) || defined(TARGET_ANDROID)
+       if (dll_lseeki64(fd, *pos, SEEK_SET) >= 0)
++#elif !defined(__GLIBC__)
++      if (dll_lseeki64(fd, (__off64_t)pos->__lldata, SEEK_SET) >= 0)
+ #else
+       if (dll_lseeki64(fd, (__off64_t)pos->__pos, SEEK_SET) >= 0)
+ #endif
+@@ -1538,6 +1544,8 @@
+       fpos64_t tmpPos;
+ #if !defined(TARGET_POSIX) || defined(TARGET_DARWIN) || defined(TARGET_FREEBSD) || defined(TARGET_ANDROID)
+       tmpPos= *pos;
++#elif !defined(__GLIBC__)
++      tmpPos.__lldata = pos->__lldata;
+ #else
+       tmpPos.__pos = (off64_t)(pos->__pos);
+ #endif

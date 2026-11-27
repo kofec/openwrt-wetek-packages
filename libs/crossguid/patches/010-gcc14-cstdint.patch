@@ -1,0 +1,9 @@
+Index: crossguid-2022-09-26/guid.h
+===================================================================
+--- crossguid-2022-09-26.orig/guid.h
++++ crossguid-2022-09-26/guid.h
+@@ -1,3 +1,4 @@
++#include <cstdint>
+ /*
+ The MIT License (MIT)
+ 

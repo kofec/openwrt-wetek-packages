@@ -1,0 +1,13 @@
+--- a/lib/python/Components/UsageConfig.py
++++ b/lib/python/Components/UsageConfig.py
+@@ -1059,7 +1059,9 @@ class NtpHandler:
+ 	def isUsable(self):
+ 		try:
+ 			result = subprocess.check_output(["chronyc", "tracking"], text=True)
+-		except subprocess.CalledProcessError:
++		except FileNotFoundError:
++			return True
++		except (subprocess.CalledProcessError, OSError):
+ 			return False
+ 		return "Leap status     : Normal" in result
+ 

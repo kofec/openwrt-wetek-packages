@@ -1,0 +1,25 @@
+--- a/xbmc/cores/DllLoader/exports/emu_msvcrt.cpp
++++ b/xbmc/cores/DllLoader/exports/emu_msvcrt.cpp
+@@ -19,6 +19,13 @@
+ #else
+ #if !defined(TARGET_DARWIN) && !defined(TARGET_FREEBSD)
+ #include <mntent.h>
++#include <paths.h>
++#ifndef _PATH_MOUNTED
++#define _PATH_MOUNTED "/etc/mtab"
++#endif
++#ifndef _PATH_MNTTAB
++#define _PATH_MNTTAB "/etc/fstab"
++#endif
+ #endif
+ #endif
+ #include <sys/stat.h>
+@@ -1324,7 +1331,7 @@
+       CLog::Log(LOGWARNING, "msvcrt.dll: dll_telli64 called, TODO: add 'int64 -> long' type checking");      //warning
+ #ifndef TARGET_POSIX
+       return static_cast<long long>(tell(fd));
+-#elif defined(TARGET_DARWIN) || defined(TARGET_FREEBSD) || defined(TARGET_ANDROID)
++#elif defined(TARGET_DARWIN) || defined(TARGET_FREEBSD) || defined(TARGET_ANDROID) || !defined(__GLIBC__)
+       return lseek(fd, 0, SEEK_CUR);
+ #else
+       return lseek64(fd, 0, SEEK_CUR);

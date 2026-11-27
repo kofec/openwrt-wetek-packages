@@ -1,0 +1,51 @@
+diff --git a/lib/python/Components/ImportChannels.py b/lib/python/Components/ImportChannels.py
+index 32e6658..cac2b07 100644
+--- a/lib/python/Components/ImportChannels.py
++++ b/lib/python/Components/ImportChannels.py
+@@ -219,31 +219,32 @@ class ImportChannels:
+ 				return
+ 
+ 		if "epg" in self.remote_fallback_import:
+-			print("[Import Channels] Writing epg.dat file on server box")
+-			try:
+-				result = loads(self.getUrl("%s/api/saveepg" % self.url, timeout=30).decode('utf-8'))
+-				if 'result' not in result and result['result'] == False:
+-					self.ImportChannelsDone(False, _("Error when writing epg.dat on the fallback receiver"))
+-			except Exception as e:
+-				print("[Import Channels] Exception: %s" % str(e))
+-				self.ImportChannelsDone(False, _("Error when writing epg.dat on the fallback receiver"))
+-				return
+-			print("[Import Channels] Get EPG Location")
++			# No /api/saveepg on the fallback receiver: on the nBox (STi7100,
++			# enigma2 2016) the EPG save runs in its GUI thread, blocks OpenWebif
++			# and new streams for tens of seconds, and once crashed its enigma2
++			# 6 s after the request. Take the epg.dat it last wrote by itself
++			# (GUI restart, shutdown) instead. Its disk may be asleep, so the
++			# requests that touch it get a longer timeout.
++			print("[Import Channels] Get EPG Location (existing epg.dat, no saveepg on server box)")
+ 			try:
+ 				epgdatfile = self.getFallbackSettingsValue(self.url, "config.misc.epgcache_filename") or "/media/hdd/epg.dat"
+ 				try:
+-					files = [file for file in _extract_owif_files(self.getUrl("%s/file?dir=%s" % (self.url, os.path.dirname(epgdatfile)))) if os.path.basename(file).startswith(os.path.basename(epgdatfile))]
++					files = [file for file in _extract_owif_files(self.getUrl("%s/file?dir=%s" % (self.url, os.path.dirname(epgdatfile)), timeout=30)) if os.path.basename(file).startswith(os.path.basename(epgdatfile))]
+ 				except:
+-					files = [file for file in _extract_owif_files(self.getUrl("%s/file?dir=/" % self.url)) if os.path.basename(file).startswith("epg.dat")]
++					files = [file for file in _extract_owif_files(self.getUrl("%s/file?dir=/" % self.url, timeout=30)) if os.path.basename(file).startswith("epg.dat")]
+ 				epg_location = files[0] if files else None
+ 			except Exception as e:
+ 				print("[Import Channels] Exception: %s" % str(e))
+ 				self.ImportChannelsDone(False, _("Error while retrieving location of epg.dat on the fallback receiver"))
+ 				return
+ 			if epg_location:
+-				print("[Import Channels] Copy EPG file...")
++				print("[Import Channels] Copy EPG file %s..." % epg_location)
+ 				try:
+-					open(os.path.join(self.tmp_dir, "epg.dat"), "wb").write(self.getUrl("%s/file?file=%s" % (self.url, epg_location)))
++					data = self.getUrl("%s/file?file=%s" % (self.url, epg_location), timeout=60)
++					if not data:
++						raise ValueError("empty answer")
++					open(os.path.join(self.tmp_dir, "epg.dat"), "wb").write(data)
++					print("[Import Channels] epg.dat from server box: %d bytes" % len(data))
+ 				except Exception as e:
+ 					print("[Import Channels] Exception: %s" % str(e))
+ 					self.ImportChannelsDone(False, _("Error while retrieving epg.dat from the fallback receiver"))

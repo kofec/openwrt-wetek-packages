@@ -1,0 +1,71 @@
+diff --git a/lib/python/Components/ImportChannels.py b/lib/python/Components/ImportChannels.py
+index e148379..32e6658 100644
+--- a/lib/python/Components/ImportChannels.py
++++ b/lib/python/Components/ImportChannels.py
+@@ -26,6 +26,55 @@ def _extract_owif_files(raw):
+ 	return data.get("files", []) if isinstance(data, dict) else []
+ 
+ 
++def _convert_epg_v7_to_v8(path):
++	# Older enigma2 images (Graterlia/OpenPLi 2016) save epg.dat as
++	# ENIGMA_EPG_V7, this enigma2 only loads V8. The formats differ only in
++	# the per-event type field (uint8 -> uint16). The PRIVATE_EPG section
++	# holds time_t values whose size depends on the libc, so it is dropped.
++	import struct
++	with open(path, "rb") as f:
++		data = f.read()
++	if len(data) < 21 or data[4:17] != b"ENIGMA_EPG_V7" or struct.unpack_from("<I", data, 0)[0] != 0x98765432:
++		return False
++	out = bytearray(data[0:4])
++	out += b"ENIGMA_EPG_V8"
++	pos = 17
++	nservices = struct.unpack_from("<i", data, pos)[0]
++	out += data[pos:pos + 4]
++	pos += 4
++	nevents_total = 0
++	for _ in range(nservices):
++		out += data[pos:pos + 12]  # uniqueEPGKey: sid, onid, tsid
++		pos += 12
++		nevents = struct.unpack_from("<i", data, pos)[0]
++		out += data[pos:pos + 4]
++		pos += 4
++		for _ in range(nevents):
++			evtype = data[pos]
++			length = data[pos + 1]
++			pos += 2
++			out += struct.pack("<HB", evtype, length)
++			body = 10 + ((length - 10) // 4) * 4 if length >= 10 else 10
++			out += data[pos:pos + body]
++			pos += body
++		nevents_total += nevents
++	# descriptor table: count, then crc, reference count, tag, length, payload
++	start = pos
++	ndescriptors = struct.unpack_from("<i", data, pos)[0]
++	pos += 4
++	for _ in range(ndescriptors):
++		pos += 8
++		pos += 2 + data[pos + 1]
++	if pos > len(data):
++		print("[Import Channels] epg.dat V7 is truncated, not converted")
++		return False
++	out += data[start:pos]
++	with open(path, "wb") as f:
++		f.write(out)
++	print("[Import Channels] epg.dat converted V7 -> V8: %d services, %d events, %d descriptors" % (nservices, nevents_total, ndescriptors))
++	return True
++
++
+ class ImportChannels:
+ 
+ 	def __init__(self):
+@@ -199,6 +248,10 @@ class ImportChannels:
+ 					print("[Import Channels] Exception: %s" % str(e))
+ 					self.ImportChannelsDone(False, _("Error while retrieving epg.dat from the fallback receiver"))
+ 					return
++				try:
++					_convert_epg_v7_to_v8(os.path.join(self.tmp_dir, "epg.dat"))
++				except Exception as e:
++					print("[Import Channels] epg.dat V7 -> V8 conversion failed: %s" % str(e))
+ 				try:
+ 					shutil.move(os.path.join(self.tmp_dir, "epg.dat"), config.misc.epgcache_filename.value)
+ 				except:

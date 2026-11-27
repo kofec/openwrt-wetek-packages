@@ -1,0 +1,13 @@
+diff --git a/plugin/plugin.py b/plugin/plugin.py
+index 3cc0fa9..764959e 100644
+--- a/plugin/plugin.py
++++ b/plugin/plugin.py
+@@ -49,7 +49,7 @@ config.OpenWebif.enabled = ConfigYesNo(default=True)
+ config.OpenWebif.identifier = ConfigYesNo(default=True)
+ config.OpenWebif.identifier_custom = ConfigYesNo(default=False)
+ config.OpenWebif.identifier_text = ConfigText(default="", fixed_size=False)
+-config.OpenWebif.port = ConfigInteger(default=80, limits=(1, 65535))
++config.OpenWebif.port = ConfigInteger(default=8000, limits=(1, 65535))  # WeTek: 80 = LuCI, 8080 = Domoticz
+ config.OpenWebif.streamport = ConfigInteger(default=8001, limits=(1, 65535))
+ config.OpenWebif.auth = ConfigYesNo(default=False)
+ config.OpenWebif.xbmcservices = ConfigYesNo(default=False)

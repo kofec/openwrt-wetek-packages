@@ -1,0 +1,13 @@
+Index: ffmpeg-6.1.4/libavdevice/v4l2.c
+===================================================================
+--- ffmpeg-6.1.4.orig/libavdevice/v4l2.c
++++ ffmpeg-6.1.4/libavdevice/v4l2.c
+@@ -134,7 +134,7 @@ static int device_open(AVFormatContext *
+     s->open_f   = prefix ## open;       \
+     s->close_f  = prefix ## close;      \
+     s->dup_f    = prefix ## dup;        \
+-    s->ioctl_f  = prefix ## ioctl;      \
++    s->ioctl_f  = (__typeof__(s->ioctl_f))prefix ## ioctl;      \
+     s->read_f   = prefix ## read;       \
+     s->mmap_f   = prefix ## mmap;       \
+     s->munmap_f = prefix ## munmap;     \

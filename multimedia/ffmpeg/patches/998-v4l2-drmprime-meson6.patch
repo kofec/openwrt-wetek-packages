@@ -1,0 +1,538 @@
+--- a/libavcodec/v4l2_m2m.h
++++ b/libavcodec/v4l2_m2m.h
+@@ -32,6 +32,10 @@
+ #include "libavcodec/avcodec.h"
+ #include "v4l2_context.h"
+ 
++#ifndef V4L2_PIX_FMT_NV12M_AMLOGIC_M6
++#define V4L2_PIX_FMT_NV12M_AMLOGIC_M6 v4l2_fourcc('A', 'M', '1', '2')
++#endif
++
+ #define container_of(ptr, type, member) ({ \
+         const __typeof__(((type *)0)->member ) *__mptr = (ptr); \
+         (type *)((char *)__mptr - offsetof(type,member) );})
+@@ -56,6 +60,7 @@
+ 
+     /* null frame/packet received */
+     int draining;
++    int output_drm;
+     AVPacket buf_pkt;
+ 
+     /* Reference to a frame. Only used during encoding */
+--- a/libavcodec/v4l2_buffers.h
++++ b/libavcodec/v4l2_buffers.h
+@@ -50,11 +50,12 @@
+     AVBufferRef *context_ref;
+     atomic_uint context_refcount;
+ 
+-    /* keep track of the mmap address and mmap length */
++    /* keep track of the mmap address, dmabuf fd and length */
+     struct V4L2Plane_info {
+         int bytesperline;
+         void * mm_addr;
+         size_t length;
++        int fd;
+     } plane_info[VIDEO_MAX_PLANES];
+ 
+     int num_planes;
+--- a/libavcodec/v4l2_buffers.c
++++ b/libavcodec/v4l2_buffers.c
+@@ -27,8 +27,23 @@
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <poll.h>
++#include "config.h"
+ #include "libavcodec/avcodec.h"
++#include "libavutil/mem.h"
+ #include "libavutil/pixdesc.h"
++#if CONFIG_LIBDRM
++#include <drm_fourcc.h>
++#include "libavutil/hwcontext_drm.h"
++#ifndef DRM_FORMAT_MOD_AMLOGIC_MESON6_SWAP64
++#define DRM_FORMAT_MOD_AMLOGIC_MESON6_SWAP64 fourcc_mod_code(AMLOGIC, (1ULL << 16))
++#endif
++#ifndef DRM_FORMAT_MOD_AMLOGIC_MESON6_SWAP64_TFF
++#define DRM_FORMAT_MOD_AMLOGIC_MESON6_SWAP64_TFF fourcc_mod_code(AMLOGIC, (1ULL << 16) | (1ULL << 17))
++#endif
++#ifndef DRM_FORMAT_MOD_AMLOGIC_MESON6_SWAP64_BFF
++#define DRM_FORMAT_MOD_AMLOGIC_MESON6_SWAP64_BFF fourcc_mod_code(AMLOGIC, (1ULL << 16) | (2ULL << 17))
++#endif
++#endif
+ #include "v4l2_context.h"
+ #include "v4l2_buffers.h"
+ #include "v4l2_m2m.h"
+@@ -227,6 +242,8 @@
+             }
+             else if (avbuf->context->streamon)
+                 ff_v4l2_buffer_enqueue(avbuf);
++            else
++                avbuf->status = V4L2BUF_AVAILABLE;
+         }
+ 
+         av_buffer_unref(&avbuf->context_ref);
+@@ -296,6 +313,119 @@
+     return 0;
+ }
+ 
++#if CONFIG_LIBDRM
++static void v4l2_free_drm_buffer(void *opaque, uint8_t *data)
++{
++    av_free(data);
++    v4l2_free_buffer(opaque, NULL);
++}
++
++static int v4l2_pixfmt_to_drm(uint32_t v4l2_fmt, uint32_t field, uint32_t *drm_fmt, uint64_t *modifier)
++{
++    *modifier = DRM_FORMAT_MOD_LINEAR;
++    switch (v4l2_fmt) {
++    case V4L2_PIX_FMT_NV12M_AMLOGIC_M6:
++        *drm_fmt = DRM_FORMAT_NV12;
++        if (field == V4L2_FIELD_INTERLACED_TB || field == V4L2_FIELD_INTERLACED)
++            *modifier = DRM_FORMAT_MOD_AMLOGIC_MESON6_SWAP64_TFF;
++        else if (field == V4L2_FIELD_INTERLACED_BT)
++            *modifier = DRM_FORMAT_MOD_AMLOGIC_MESON6_SWAP64_BFF;
++        else
++            *modifier = DRM_FORMAT_MOD_AMLOGIC_MESON6_SWAP64;
++        return 0;
++    case V4L2_PIX_FMT_NV12:
++    case V4L2_PIX_FMT_NV12M:
++        *drm_fmt = DRM_FORMAT_NV12;
++        return 0;
++    case V4L2_PIX_FMT_NV21:
++    case V4L2_PIX_FMT_NV21M:
++        *drm_fmt = DRM_FORMAT_NV21;
++        return 0;
++    case V4L2_PIX_FMT_YUV420:
++    case V4L2_PIX_FMT_YUV420M:
++        *drm_fmt = DRM_FORMAT_YUV420;
++        return 0;
++    case V4L2_PIX_FMT_YVU420:
++    case V4L2_PIX_FMT_YVU420M:
++        *drm_fmt = DRM_FORMAT_YVU420;
++        return 0;
++    default:
++        return AVERROR(EINVAL);
++    }
++}
++
++static int v4l2_buffer_buf_to_drmframe(AVFrame *frame, V4L2Buffer *avbuf)
++{
++    V4L2Context *ctx = avbuf->context;
++    uint32_t v4l2_fmt = V4L2_TYPE_IS_MULTIPLANAR(ctx->type) ?
++        ctx->format.fmt.pix_mp.pixelformat : ctx->format.fmt.pix.pixelformat;
++    uint32_t drm_fmt = 0;
++    uint64_t modifier = DRM_FORMAT_MOD_LINEAR;
++    AVDRMFrameDescriptor *desc;
++    int i, ret;
++
++    ret = v4l2_pixfmt_to_drm(v4l2_fmt, avbuf->buf.field, &drm_fmt, &modifier);
++    if (ret < 0)
++        return ret;
++
++    desc = av_mallocz(sizeof(*desc));
++    if (!desc)
++        return AVERROR(ENOMEM);
++
++    desc->nb_objects = avbuf->num_planes;
++    for (i = 0; i < avbuf->num_planes; i++) {
++        desc->objects[i].fd = avbuf->plane_info[i].fd;
++        desc->objects[i].size = avbuf->plane_info[i].length;
++        desc->objects[i].format_modifier = modifier;
++    }
++
++    desc->nb_layers = 1;
++    desc->layers[0].format = drm_fmt;
++    if (avbuf->num_planes > 1) {
++        desc->layers[0].nb_planes = avbuf->num_planes;
++        for (i = 0; i < avbuf->num_planes; i++) {
++            desc->layers[0].planes[i].object_index = i;
++            desc->layers[0].planes[i].offset = avbuf->planes[i].data_offset;
++            desc->layers[0].planes[i].pitch = avbuf->plane_info[i].bytesperline;
++        }
++    } else if (drm_fmt == DRM_FORMAT_NV12 || drm_fmt == DRM_FORMAT_NV21) {
++        int height = V4L2_TYPE_IS_MULTIPLANAR(ctx->type) ?
++            ctx->format.fmt.pix_mp.height : ctx->format.fmt.pix.height;
++        desc->layers[0].nb_planes = 2;
++        desc->layers[0].planes[0].object_index = 0;
++        desc->layers[0].planes[0].offset = 0;
++        desc->layers[0].planes[0].pitch = avbuf->plane_info[0].bytesperline;
++        desc->layers[0].planes[1].object_index = 0;
++        desc->layers[0].planes[1].offset = avbuf->plane_info[0].bytesperline * height;
++        desc->layers[0].planes[1].pitch = avbuf->plane_info[0].bytesperline;
++    } else {
++        desc->layers[0].nb_planes = 1;
++        desc->layers[0].planes[0].object_index = 0;
++        desc->layers[0].planes[0].offset = 0;
++        desc->layers[0].planes[0].pitch = avbuf->plane_info[0].bytesperline;
++    }
++
++    ret = v4l2_buf_increase_ref(avbuf);
++    if (ret) {
++        av_free(desc);
++        return ret;
++    }
++
++    frame->buf[0] = av_buffer_create((uint8_t *)desc, sizeof(*desc),
++                                     v4l2_free_drm_buffer, avbuf,
++                                     AV_BUFFER_FLAG_READONLY);
++    if (!frame->buf[0]) {
++        av_free(desc);
++        v4l2_free_buffer(avbuf, NULL);
++        return AVERROR(ENOMEM);
++    }
++
++    frame->data[0] = (uint8_t *)desc;
++    frame->format = AV_PIX_FMT_DRM_PRIME;
++    return 0;
++}
++#endif
++
+ static int v4l2_buffer_buf_to_swframe(AVFrame *frame, V4L2Buffer *avbuf)
+ {
+     int i, ret;
+@@ -422,13 +552,30 @@
+     av_frame_unref(frame);
+ 
+     /* 1. get references to the actual data */
+-    ret = v4l2_buffer_buf_to_swframe(frame, avbuf);
++#if CONFIG_LIBDRM
++    if (avbuf->context->av_pix_fmt == AV_PIX_FMT_DRM_PRIME)
++        ret = v4l2_buffer_buf_to_drmframe(frame, avbuf);
++    else
++#endif
++        ret = v4l2_buffer_buf_to_swframe(frame, avbuf);
+     if (ret)
+         return ret;
+ 
+     /* 2. get frame information */
+     if (avbuf->buf.flags & V4L2_BUF_FLAG_KEYFRAME)
+         frame->flags |= AV_FRAME_FLAG_KEY;
++
++    switch (avbuf->buf.field) {
++    case V4L2_FIELD_INTERLACED_TB:
++    case V4L2_FIELD_INTERLACED:
++        frame->flags |= AV_FRAME_FLAG_INTERLACED | AV_FRAME_FLAG_TOP_FIELD_FIRST;
++        break;
++    case V4L2_FIELD_INTERLACED_BT:
++        frame->flags |= AV_FRAME_FLAG_INTERLACED;
++        break;
++    default:
++        break;
++    }
+     frame->color_primaries = v4l2_get_color_primaries(avbuf);
+     frame->colorspace = v4l2_get_color_space(avbuf);
+     frame->color_range = v4l2_get_color_range(avbuf);
+@@ -519,26 +666,48 @@
+     } else
+         avbuf->num_planes = 1;
+ 
+-    for (i = 0; i < avbuf->num_planes; i++) {
++    for (i = 0; i < VIDEO_MAX_PLANES; i++)
++        avbuf->plane_info[i].fd = -1;
+ 
++    for (i = 0; i < avbuf->num_planes; i++) {
++        avbuf->plane_info[i].mm_addr = NULL;
+         avbuf->plane_info[i].bytesperline = V4L2_TYPE_IS_MULTIPLANAR(ctx->type) ?
+             ctx->format.fmt.pix_mp.plane_fmt[i].bytesperline :
+             ctx->format.fmt.pix.bytesperline;
++        avbuf->plane_info[i].length = V4L2_TYPE_IS_MULTIPLANAR(ctx->type) ?
++            avbuf->buf.m.planes[i].length : avbuf->buf.length;
++
++#if CONFIG_LIBDRM
++        if (!V4L2_TYPE_IS_OUTPUT(ctx->type) &&
++            ctx->av_pix_fmt == AV_PIX_FMT_DRM_PRIME) {
++            struct v4l2_exportbuffer expbuf = {
++                .type = ctx->type,
++                .index = index,
++                .plane = i,
++                .flags = O_RDONLY,
++            };
++            ret = ioctl(buf_to_m2mctx(avbuf)->fd, VIDIOC_EXPBUF, &expbuf);
++            if (ret < 0)
++                return AVERROR(errno);
++            avbuf->plane_info[i].fd = expbuf.fd;
++            continue;
++        }
++#endif
+ 
+         if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
+-            avbuf->plane_info[i].length = avbuf->buf.m.planes[i].length;
+             avbuf->plane_info[i].mm_addr = mmap(NULL, avbuf->buf.m.planes[i].length,
+                                            PROT_READ | PROT_WRITE, MAP_SHARED,
+                                            buf_to_m2mctx(avbuf)->fd, avbuf->buf.m.planes[i].m.mem_offset);
+         } else {
+-            avbuf->plane_info[i].length = avbuf->buf.length;
+             avbuf->plane_info[i].mm_addr = mmap(NULL, avbuf->buf.length,
+                                           PROT_READ | PROT_WRITE, MAP_SHARED,
+                                           buf_to_m2mctx(avbuf)->fd, avbuf->buf.m.offset);
+         }
+ 
+-        if (avbuf->plane_info[i].mm_addr == MAP_FAILED)
++        if (avbuf->plane_info[i].mm_addr == MAP_FAILED) {
++            avbuf->plane_info[i].mm_addr = NULL;
+             return AVERROR(ENOMEM);
++        }
+     }
+ 
+     avbuf->status = V4L2BUF_AVAILABLE;
+--- a/libavcodec/v4l2_context.c
++++ b/libavcodec/v4l2_context.c
+@@ -27,6 +27,7 @@
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <poll.h>
++#include "config.h"
+ #include "libavcodec/avcodec.h"
+ #include "decode.h"
+ #include "v4l2_buffers.h"
+@@ -200,14 +201,20 @@
+         return 0;
+     }
+ 
+-    if (v4l2_resolution_changed(&s->capture, &cap_fmt)) {
+-        s->capture.height = v4l2_get_height(&cap_fmt);
+-        s->capture.width = v4l2_get_width(&cap_fmt);
+-        s->capture.sample_aspect_ratio = v4l2_get_sar(&s->capture);
+-    } else {
++    /*
++     * Always reinit capture on V4L2_EVENT_SRC_CH_RESOLUTION: stateful drivers
++     * such as meson-vdec emit this when SPS arrives before STREAMON(capture)
++     * or when DPB/stride changes at the same width/height, leaving the
++     * firmware in NEEDS_RESUME until REQBUFS+STREAMON.
++     */
++    if (!(evt.u.src_change.changes & V4L2_EVENT_SRC_CH_RESOLUTION)) {
+         v4l2_start_decode(ctx);
+         return 0;
+     }
++    v4l2_resolution_changed(&s->capture, &cap_fmt);
++    s->capture.height = v4l2_get_height(&cap_fmt);
++    s->capture.width = v4l2_get_width(&cap_fmt);
++    s->capture.sample_aspect_ratio = v4l2_get_sar(&s->capture);
+ 
+     s->reinit = 1;
+ 
+@@ -454,9 +461,15 @@
+ 
+         for (j = 0; j < buffer->num_planes; j++) {
+             struct V4L2Plane_info *p = &buffer->plane_info[j];
+-            if (p->mm_addr && p->length)
++            if (p->mm_addr && p->length) {
+                 if (munmap(p->mm_addr, p->length) < 0)
+                     av_log(logger(ctx), AV_LOG_ERROR, "%s unmap plane (%s))\n", ctx->name, av_err2str(AVERROR(errno)));
++                p->mm_addr = NULL;
++            }
++            if (p->fd >= 0) {
++                close(p->fd);
++                p->fd = -1;
++            }
+         }
+     }
+ 
+@@ -487,16 +500,71 @@
+     return 0;
+ }
+ 
++#if CONFIG_LIBDRM
++static int v4l2_try_v4l2_format(V4L2Context *ctx, uint32_t v4l2_fmt)
++{
++    struct v4l2_format *fmt = &ctx->format;
++
++    if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type))
++        fmt->fmt.pix_mp.pixelformat = v4l2_fmt;
++    else
++        fmt->fmt.pix.pixelformat = v4l2_fmt;
++
++    fmt->type = ctx->type;
++    if (ioctl(ctx_to_m2mctx(ctx)->fd, VIDIOC_TRY_FMT, fmt))
++        return AVERROR(EINVAL);
++
++    return 0;
++}
++
++static int v4l2_get_drm_raw_format(V4L2Context *ctx, enum AVPixelFormat *p)
++{
++    struct v4l2_fmtdesc fdesc;
++    uint32_t chosen = 0;
++
++    memset(&fdesc, 0, sizeof(fdesc));
++    fdesc.type = ctx->type;
++
++    for (; !ioctl(ctx_to_m2mctx(ctx)->fd, VIDIOC_ENUM_FMT, &fdesc); fdesc.index++) {
++        if (fdesc.pixelformat == V4L2_PIX_FMT_NV12M_AMLOGIC_M6) {
++            chosen = fdesc.pixelformat;
++            break;
++        }
++        if (!chosen && (fdesc.pixelformat == V4L2_PIX_FMT_NV12M ||
++                        fdesc.pixelformat == V4L2_PIX_FMT_NV12 ||
++                        fdesc.pixelformat == V4L2_PIX_FMT_NV21M ||
++                        fdesc.pixelformat == V4L2_PIX_FMT_NV21 ||
++                        fdesc.pixelformat == V4L2_PIX_FMT_YUV420M ||
++                        fdesc.pixelformat == V4L2_PIX_FMT_YUV420))
++            chosen = fdesc.pixelformat;
++    }
++
++    if (!chosen || v4l2_try_v4l2_format(ctx, chosen))
++        return AVERROR(EINVAL);
++
++    *p = AV_PIX_FMT_DRM_PRIME;
++    return 0;
++}
++#endif
++
+ static int v4l2_get_raw_format(V4L2Context* ctx, enum AVPixelFormat *p)
+ {
+     enum AVPixelFormat pixfmt = ctx->av_pix_fmt;
+     struct v4l2_fmtdesc fdesc;
+     int ret;
+ 
++#if CONFIG_LIBDRM
++    if (pixfmt == AV_PIX_FMT_DRM_PRIME || ctx_to_m2mctx(ctx)->output_drm) {
++        ret = v4l2_get_drm_raw_format(ctx, p);
++        if (!ret)
++            return 0;
++    }
++#endif
++
+     memset(&fdesc, 0, sizeof(fdesc));
+     fdesc.type = ctx->type;
+ 
+-    if (pixfmt != AV_PIX_FMT_NONE) {
++    if (pixfmt != AV_PIX_FMT_NONE && pixfmt != AV_PIX_FMT_DRM_PRIME) {
+         ret = v4l2_try_raw_format(ctx, pixfmt);
+         if (!ret)
+             return 0;
+--- a/libavcodec/v4l2_m2m_dec.c
++++ b/libavcodec/v4l2_m2m_dec.c
+@@ -26,9 +26,11 @@
+ #include "libavutil/pixfmt.h"
+ #include "libavutil/pixdesc.h"
+ #include "libavutil/opt.h"
++#include "config.h"
+ #include "libavcodec/avcodec.h"
+ #include "codec_internal.h"
+ #include "libavcodec/decode.h"
++#include "hwconfig.h"
+ 
+ #include "v4l2_context.h"
+ #include "v4l2_m2m.h"
+@@ -63,8 +65,33 @@
+     }
+ 
+     /* 2.1 update the AVCodecContext */
+-    avctx->pix_fmt = ff_v4l2_format_v4l2_to_avfmt(capture->format.fmt.pix_mp.pixelformat, AV_CODEC_ID_RAWVIDEO);
+-    capture->av_pix_fmt = avctx->pix_fmt;
++    if (!capture->width || !capture->height) {
++        capture->width = V4L2_TYPE_IS_MULTIPLANAR(capture->type) ?
++            capture->format.fmt.pix_mp.width : capture->format.fmt.pix.width;
++        capture->height = V4L2_TYPE_IS_MULTIPLANAR(capture->type) ?
++            capture->format.fmt.pix_mp.height : capture->format.fmt.pix.height;
++    }
++#if CONFIG_LIBDRM
++    if (s->output_drm) {
++        uint32_t v4l2_pix = V4L2_TYPE_IS_MULTIPLANAR(capture->type) ?
++            capture->format.fmt.pix_mp.pixelformat : capture->format.fmt.pix.pixelformat;
++        enum AVPixelFormat sw_fmt = (v4l2_pix == V4L2_PIX_FMT_NV12M_AMLOGIC_M6) ?
++            AV_PIX_FMT_NV12 :
++            ff_v4l2_format_v4l2_to_avfmt(v4l2_pix, AV_CODEC_ID_RAWVIDEO);
++        const enum AVPixelFormat pix_fmts[] = { AV_PIX_FMT_DRM_PRIME, AV_PIX_FMT_NONE };
++
++        avctx->sw_pix_fmt = sw_fmt;
++        ret = ff_get_format(avctx, pix_fmts);
++        if (ret < 0)
++            return ret;
++        avctx->pix_fmt = ret;
++        capture->av_pix_fmt = ret;
++    } else
++#endif
++    {
++        avctx->pix_fmt = ff_v4l2_format_v4l2_to_avfmt(capture->format.fmt.pix_mp.pixelformat, AV_CODEC_ID_RAWVIDEO);
++        capture->av_pix_fmt = avctx->pix_fmt;
++    }
+ 
+     /* 3. set the crop parameters */
+     selection.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+@@ -90,6 +117,12 @@
+             av_log(avctx, AV_LOG_ERROR, "can't request capture buffers\n");
+             return AVERROR(ENOMEM);
+         }
++    } else {
++        int i;
++        for (i = 0; i < capture->num_buffers; i++) {
++            if (capture->buffers[i].status == V4L2BUF_AVAILABLE)
++                ff_v4l2_buffer_enqueue(&capture->buffers[i]);
++        }
+     }
+ 
+     /* 5. start the capture process */
+@@ -204,6 +237,10 @@
+ 
+     capture->av_codec_id = AV_CODEC_ID_RAWVIDEO;
+     capture->av_pix_fmt = avctx->pix_fmt;
++#if CONFIG_LIBDRM
++    if (avctx->pix_fmt == AV_PIX_FMT_DRM_PRIME)
++        s->output_drm = 1;
++#endif
+ 
+     s->avctx = avctx;
+     ret = ff_v4l2_m2m_codec_init(priv);
+@@ -215,11 +252,50 @@
+     return v4l2_prepare_decoder(s);
+ }
+ 
++static void v4l2_decode_flush(AVCodecContext *avctx)
++{
++    V4L2m2mContext *s = ((V4L2m2mPriv *)avctx->priv_data)->context;
++    V4L2Context *output = &s->output;
++    V4L2Context *capture = &s->capture;
++    int i;
++
++    if (!s || s->fd < 0)
++        return;
++
++    if (output->streamon)
++        ff_v4l2_context_set_status(output, VIDIOC_STREAMOFF);
++    if (capture->streamon)
++        ff_v4l2_context_set_status(capture, VIDIOC_STREAMOFF);
++
++    av_packet_unref(&s->buf_pkt);
++    s->draining = 0;
++    output->done = 0;
++    capture->done = 0;
++
++    if (output->buffers) {
++        for (i = 0; i < output->num_buffers; i++)
++            output->buffers[i].status = V4L2BUF_AVAILABLE;
++    }
++    if (capture->buffers) {
++        for (i = 0; i < capture->num_buffers; i++) {
++            if (capture->buffers[i].status == V4L2BUF_IN_DRIVER)
++                capture->buffers[i].status = V4L2BUF_AVAILABLE;
++        }
++    }
++}
++
+ static av_cold int v4l2_decode_close(AVCodecContext *avctx)
+ {
+     return ff_v4l2_m2m_codec_end(avctx->priv_data);
+ }
+ 
++static const AVCodecHWConfigInternal *const v4l2_m2m_hw_configs[] = {
++#if CONFIG_LIBDRM
++    HW_CONFIG_INTERNAL(DRM_PRIME),
++#endif
++    NULL
++};
++
+ #define OFFSET(x) offsetof(V4L2m2mPriv, x)
+ #define FLAGS AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_DECODING_PARAM
+ 
+@@ -249,7 +325,9 @@
+         .p.priv_class   = &v4l2_m2m_ ## NAME ## _dec_class, \
+         .init           = v4l2_decode_init, \
+         FF_CODEC_RECEIVE_FRAME_CB(v4l2_receive_frame), \
++        .flush          = v4l2_decode_flush, \
+         .close          = v4l2_decode_close, \
++        .hw_configs     = v4l2_m2m_hw_configs, \
+         .bsfs           = bsf_name, \
+         .p.capabilities = AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_DELAY | AV_CODEC_CAP_AVOID_PROBING, \
+         .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE | \

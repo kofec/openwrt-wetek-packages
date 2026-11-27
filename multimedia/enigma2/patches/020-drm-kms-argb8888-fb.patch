@@ -1,0 +1,906 @@
+diff --git a/lib/gdi/fb.cpp b/lib/gdi/fb.cpp
+index 21bcd35..c60398d 100644
+--- a/lib/gdi/fb.cpp
++++ b/lib/gdi/fb.cpp
+@@ -9,6 +9,850 @@
+ 
+ #include <lib/gdi/fb.h>
+ 
++#ifdef HAVE_DRMFB
++
++#include <drm_fourcc.h>
++#include <errno.h>
++#include <poll.h>
++#include <pthread.h>
++#include <string.h>
++#include <xf86drm.h>
++#include <xf86drmMode.h>
++
++struct DrmDumbBuf
++{
++	uint32_t width;
++	uint32_t height;
++	uint32_t pitch;
++	uint64_t size;
++	uint32_t handle;
++	uint32_t fb_id;
++	uint8_t *map;
++};
++
++struct DrmFbState
++{
++	int fd;
++	char dev_path[32];
++	uint32_t conn_id;
++	uint32_t crtc_id;
++	uint32_t crtc_idx;
++	uint32_t primary_plane_id;
++	uint32_t overlay_plane_id;
++	drmModeModeInfo mode;
++	drmModeCrtcPtr saved_crtc;
++	DrmDumbBuf bufs[2];
++	DrmDumbBuf base_buf;
++	int front_idx;
++	bool mode_set;
++	bool use_scaled_plane;
++	bool use_page_flip;
++	unsigned char *shadow_buf;
++	size_t shadow_size;
++	uint32_t *scale_x_lut;
++	uint32_t *scale_y_lut;
++	uint32_t *scale_row_buf;
++	pthread_mutex_t lock;
++};
++
++static int drmCreateDumb(int fd, uint32_t w, uint32_t h, DrmDumbBuf *b)
++{
++	memset(b, 0, sizeof(*b));
++	b->width = w;
++	b->height = h;
++
++	struct drm_mode_create_dumb cd = {};
++	cd.width = w;
++	cd.height = h;
++	cd.bpp = 32;
++	if (drmIoctl(fd, DRM_IOCTL_MODE_CREATE_DUMB, &cd) < 0)
++	{
++		eDebug("[drmfb] DRM_IOCTL_MODE_CREATE_DUMB(%ux%u): %m", w, h);
++		return -1;
++	}
++
++	b->handle = cd.handle;
++	b->pitch = cd.pitch;
++	b->size = cd.size;
++
++	uint32_t handles[4] = { b->handle, 0, 0, 0 };
++	uint32_t pitches[4] = { b->pitch, 0, 0, 0 };
++	uint32_t offsets[4] = { 0, 0, 0, 0 };
++
++	/* Meson6 OSD1 requires ARGB8888 (per-pixel alpha over VD1) */
++	if (drmModeAddFB2(fd, w, h, DRM_FORMAT_ARGB8888, handles, pitches, offsets, &b->fb_id, 0) != 0)
++	{
++		if (drmModeAddFB2(fd, w, h, DRM_FORMAT_XRGB8888, handles, pitches, offsets, &b->fb_id, 0) != 0)
++		{
++			eDebug("[drmfb] drmModeAddFB2(%ux%u): %m", w, h);
++			struct drm_mode_destroy_dumb dd = {};
++			dd.handle = b->handle;
++			drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
++			b->handle = 0;
++			return -1;
++		}
++	}
++
++	struct drm_mode_map_dumb md = {};
++	md.handle = b->handle;
++	if (drmIoctl(fd, DRM_IOCTL_MODE_MAP_DUMB, &md) < 0)
++	{
++		eDebug("[drmfb] DRM_IOCTL_MODE_MAP_DUMB: %m");
++		drmModeRmFB(fd, b->fb_id);
++		b->fb_id = 0;
++		struct drm_mode_destroy_dumb dd = {};
++		dd.handle = b->handle;
++		drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
++		b->handle = 0;
++		return -1;
++	}
++
++	b->map = static_cast<uint8_t *>(mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, md.offset));
++	if (b->map == MAP_FAILED)
++	{
++		b->map = NULL;
++		eDebug("[drmfb] mmap dumb buffer: %m");
++		drmModeRmFB(fd, b->fb_id);
++		b->fb_id = 0;
++		struct drm_mode_destroy_dumb dd = {};
++		dd.handle = b->handle;
++		drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
++		b->handle = 0;
++		return -1;
++	}
++
++	memset(b->map, 0, b->size);
++	return 0;
++}
++
++static void drmDestroyDumb(int fd, DrmDumbBuf *b)
++{
++	if (b->map)
++	{
++		munmap(b->map, b->size);
++		b->map = NULL;
++	}
++	if (b->fb_id)
++	{
++		drmModeRmFB(fd, b->fb_id);
++		b->fb_id = 0;
++	}
++	if (b->handle)
++	{
++		struct drm_mode_destroy_dumb dd = {};
++		dd.handle = b->handle;
++		drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dd);
++		b->handle = 0;
++	}
++	memset(b, 0, sizeof(*b));
++}
++
++static int drmGetPlaneType(int fd, uint32_t plane_id)
++{
++	drmModeObjectPropertiesPtr props = drmModeObjectGetProperties(fd, plane_id, DRM_MODE_OBJECT_PLANE);
++	if (!props)
++		return -1;
++
++	int type = -1;
++	for (uint32_t i = 0; i < props->count_props; ++i)
++	{
++		drmModePropertyPtr prop = drmModeGetProperty(fd, props->props[i]);
++		if (prop)
++		{
++			if (strcmp(prop->name, "type") == 0)
++				type = static_cast<int>(props->prop_values[i]);
++			drmModeFreeProperty(prop);
++			if (type >= 0)
++				break;
++		}
++	}
++	drmModeFreeObjectProperties(props);
++	return type;
++}
++
++static int drmTryOpenCard(const char *path, bool require_meson, DrmFbState *st)
++{
++	int fd = open(path, O_RDWR | O_CLOEXEC);
++	if (fd < 0)
++		return -1;
++
++	if (require_meson)
++	{
++		drmVersionPtr v = drmGetVersion(fd);
++		bool is_meson = v && v->name && strcmp(v->name, "meson") == 0;
++		drmFreeVersion(v);
++		if (!is_meson)
++		{
++			close(fd);
++			return -1;
++		}
++	}
++
++	uint64_t has_dumb = 0;
++	if (drmGetCap(fd, DRM_CAP_DUMB_BUFFER, &has_dumb) < 0 || !has_dumb)
++	{
++		close(fd);
++		return -1;
++	}
++
++	drmModeResPtr res = drmModeGetResources(fd);
++	if (!res || res->count_connectors == 0 || res->count_crtcs == 0)
++	{
++		if (res)
++			drmModeFreeResources(res);
++		close(fd);
++		return -1;
++	}
++
++	drmModeConnectorPtr conn = NULL;
++	for (int i = 0; i < res->count_connectors; ++i)
++	{
++		drmModeConnectorPtr c = drmModeGetConnector(fd, res->connectors[i]);
++		if (c && c->connection == DRM_MODE_CONNECTED && c->count_modes > 0)
++		{
++			conn = c;
++			break;
++		}
++		if (c)
++			drmModeFreeConnector(c);
++	}
++	if (!conn)
++	{
++		drmModeFreeResources(res);
++		close(fd);
++		return -1;
++	}
++
++	uint32_t crtc_id = 0;
++	uint32_t crtc_idx = 0;
++	if (conn->encoder_id)
++	{
++		drmModeEncoderPtr enc = drmModeGetEncoder(fd, conn->encoder_id);
++		if (enc)
++		{
++			crtc_id = enc->crtc_id;
++			drmModeFreeEncoder(enc);
++		}
++	}
++	if (!crtc_id)
++	{
++		for (int i = 0; i < conn->count_encoders && !crtc_id; ++i)
++		{
++			drmModeEncoderPtr enc = drmModeGetEncoder(fd, conn->encoders[i]);
++			if (!enc)
++				continue;
++			for (int j = 0; j < res->count_crtcs; ++j)
++			{
++				if (enc->possible_crtcs & (1u << j))
++				{
++					crtc_id = res->crtcs[j];
++					crtc_idx = static_cast<uint32_t>(j);
++					break;
++				}
++			}
++			drmModeFreeEncoder(enc);
++		}
++	}
++	else
++	{
++		for (int j = 0; j < res->count_crtcs; ++j)
++		{
++			if (res->crtcs[j] == crtc_id)
++			{
++				crtc_idx = static_cast<uint32_t>(j);
++				break;
++			}
++		}
++	}
++
++	if (!crtc_id)
++	{
++		drmModeFreeConnector(conn);
++		drmModeFreeResources(res);
++		close(fd);
++		return -1;
++	}
++
++	drmModeCrtcPtr saved = drmModeGetCrtc(fd, crtc_id);
++	drmModeModeInfo chosen = conn->modes[0];
++	bool mode_picked = false;
++	if (saved && saved->mode_valid)
++	{
++		chosen = saved->mode;
++		mode_picked = true;
++	}
++	if (!mode_picked)
++	{
++		for (int i = 0; i < conn->count_modes; ++i)
++		{
++			if (conn->modes[i].type & DRM_MODE_TYPE_PREFERRED)
++			{
++				chosen = conn->modes[i];
++				break;
++			}
++		}
++	}
++
++	uint32_t primary_plane_id = 0;
++	uint32_t overlay_plane_id = 0;
++	if (drmSetClientCap(fd, DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1) == 0)
++	{
++		drmModePlaneResPtr pres = drmModeGetPlaneResources(fd);
++		if (pres)
++		{
++			for (uint32_t i = 0; i < pres->count_planes; ++i)
++			{
++				drmModePlanePtr pl = drmModeGetPlane(fd, pres->planes[i]);
++				if (!pl)
++					continue;
++				if (pl->possible_crtcs & (1u << crtc_idx))
++				{
++					int ptype = drmGetPlaneType(fd, pl->plane_id);
++					if (ptype == DRM_PLANE_TYPE_PRIMARY && !primary_plane_id)
++						primary_plane_id = pl->plane_id;
++					else if (ptype == DRM_PLANE_TYPE_OVERLAY && !overlay_plane_id)
++						overlay_plane_id = pl->plane_id;
++				}
++				drmModeFreePlane(pl);
++			}
++			drmModeFreePlaneResources(pres);
++		}
++	}
++
++	st->fd = fd;
++	snprintf(st->dev_path, sizeof(st->dev_path), "%s", path);
++	st->conn_id = conn->connector_id;
++	st->crtc_id = crtc_id;
++	st->crtc_idx = crtc_idx;
++	st->primary_plane_id = primary_plane_id;
++	st->overlay_plane_id = overlay_plane_id;
++	st->mode = chosen;
++	st->saved_crtc = saved;
++	st->use_page_flip = true;
++
++	drmModeFreeConnector(conn);
++	drmModeFreeResources(res);
++	return 0;
++}
++
++static int drmSetCrtcRetry(int fd, uint32_t crtc_id, uint32_t fb_id, uint32_t conn_id, drmModeModeInfo *mode)
++{
++	int rc = -1;
++	for (int attempt = 0; attempt < 20; ++attempt)
++	{
++		rc = drmModeSetCrtc(fd, crtc_id, fb_id, 0, 0, &conn_id, 1, mode);
++		if (rc == 0)
++			return 0;
++		if (errno != EACCES && errno != EBUSY)
++			break;
++		usleep(250000);
++	}
++	return rc;
++}
++
++static void drmOnPageFlip(int, unsigned int, unsigned int, unsigned int, void *data)
++{
++	*static_cast<bool *>(data) = true;
++}
++
++fbClass *fbClass::instance;
++
++fbClass *fbClass::getInstance()
++{
++	return instance;
++}
++
++int fbClass::getDrmFd()
++{
++	return (instance && instance->m_drm) ? instance->m_drm->fd : -1;
++}
++
++uint32_t fbClass::getDrmCrtcId()
++{
++	return (instance && instance->m_drm) ? instance->m_drm->crtc_id : 0;
++}
++
++uint32_t fbClass::getDrmOverlayPlaneId()
++{
++	return (instance && instance->m_drm) ? instance->m_drm->overlay_plane_id : 0;
++}
++
++uint32_t fbClass::getDrmModeWidth()
++{
++	return (instance && instance->m_drm) ? instance->m_drm->mode.hdisplay : 0;
++}
++
++uint32_t fbClass::getDrmModeHeight()
++{
++	return (instance && instance->m_drm) ? instance->m_drm->mode.vdisplay : 0;
++}
++
++fbClass::fbClass(const char *fb)
++{
++	(void)fb;
++	m_manual_blit = 1;
++	instance = this;
++	locked = 0;
++	lfb = 0;
++	m_lfb_base = 0;
++	xRes = yRes = stride = bpp = 0;
++	available = 0;
++	m_available_total = 0;
++	m_phys_mem = 0;
++	m_phys_mem_base = 0;
++	m_number_of_pages = 1;
++	fbFd = -1;
++	memset(&screeninfo, 0, sizeof(screeninfo));
++
++	cmap.start = 0;
++	cmap.len = 256;
++	cmap.red = red;
++	cmap.green = green;
++	cmap.blue = blue;
++	cmap.transp = trans;
++
++	m_drm = new DrmFbState();
++	memset(m_drm, 0, sizeof(*m_drm));
++	m_drm->fd = -1;
++	pthread_mutex_init(&m_drm->lock, NULL);
++
++	bool found = false;
++	const char *forced = getenv("ENIGMA_DRM_CARD");
++	if (forced && forced[0])
++	{
++		found = (drmTryOpenCard(forced, false, m_drm) == 0);
++	}
++	else
++	{
++		char path[32];
++		for (int pass = 0; pass < 2 && !found; ++pass)
++		{
++			bool require_meson = (pass == 0);
++			for (int i = 0; i < 8; ++i)
++			{
++				snprintf(path, sizeof(path), "/dev/dri/card%d", i);
++				if (drmTryOpenCard(path, require_meson, m_drm) == 0)
++				{
++					found = true;
++					break;
++				}
++			}
++		}
++	}
++
++	if (!found)
++	{
++		eDebug("[drmfb] no usable DRM/KMS display found in /dev/dri/card*");
++		pthread_mutex_destroy(&m_drm->lock);
++		delete m_drm;
++		m_drm = NULL;
++		return;
++	}
++
++	/* Pre-allocate shadow buffer once at max OSD size (1920x1080x4) so gRC thread never hits a freed lfb during SetMode */
++	size_t init_shadow = 1920u * 1080u * 4u;
++	size_t mode_shadow = static_cast<size_t>(m_drm->mode.hdisplay) * static_cast<size_t>(m_drm->mode.vdisplay) * 4u;
++	if (mode_shadow > init_shadow)
++		init_shadow = mode_shadow;
++	void *p_shadow = NULL;
++	if (posix_memalign(&p_shadow, 64, init_shadow) == 0 && p_shadow)
++	{
++		memset(p_shadow, 0, init_shadow);
++		m_drm->shadow_buf = static_cast<unsigned char *>(p_shadow);
++		m_drm->shadow_size = init_shadow;
++		m_lfb_base = m_drm->shadow_buf;
++		lfb = m_lfb_base;
++	}
++
++	fbFd = m_drm->fd;
++	uint32_t mw = m_drm->mode.hdisplay;
++	uint32_t mh = m_drm->mode.vdisplay;
++	if (!((mw == 1920 && mh == 1080) || (mw == 1280 && mh == 720) || (mw == 720 && mh == 576)))
++	{
++		mw = 1280;
++		mh = 720;
++	}
++
++	screeninfo.xres = screeninfo.xres_virtual = mw;
++	screeninfo.yres = screeninfo.yres_virtual = mh;
++	screeninfo.bits_per_pixel = 32;
++	xRes = static_cast<int>(mw);
++	yRes = static_cast<int>(mh);
++	bpp = 32;
++	stride = xRes * 4;
++	m_available_total = stride * yRes;
++	available = m_available_total;
++
++	showConsole(0);
++
++	eDebug("[drmfb] opened %s crtc=%u conn=%u primary=%u overlay=%u mode=%ux%u@%uHz",
++		m_drm->dev_path, m_drm->crtc_id, m_drm->conn_id,
++		m_drm->primary_plane_id, m_drm->overlay_plane_id,
++		m_drm->mode.hdisplay, m_drm->mode.vdisplay, m_drm->mode.vrefresh);
++}
++
++int fbClass::showConsole(int state)
++{
++	int fd = open("/dev/tty0", O_RDWR);
++	if (fd >= 0)
++	{
++		if (ioctl(fd, KDSETMODE, state ? KD_TEXT : KD_GRAPHICS) < 0)
++			eDebug("[drmfb] setting /dev/tty0 status failed.");
++		close(fd);
++	}
++	return 0;
++}
++
++int fbClass::SetMode(int nxRes, int nyRes, int nbpp)
++{
++	if (!m_drm || m_drm->fd < 0 || nxRes <= 0 || nyRes <= 0)
++		return -1;
++	(void)nbpp;
++
++	pthread_mutex_lock(&m_drm->lock);
++
++	/* Always 32 bpp ARGB8888 for DRM OSD1 */
++	int new_stride = nxRes * 4;
++	size_t new_size = static_cast<size_t>(new_stride) * static_cast<size_t>(nyRes);
++
++	/* Reuse pre-allocated shadow buffer without freeing it while gRC thread may still draw */
++	if (!m_drm->shadow_buf || new_size > m_drm->shadow_size)
++	{
++		void *new_shadow = NULL;
++		if (posix_memalign(&new_shadow, 64, new_size) != 0 || !new_shadow)
++		{
++			eDebug("[drmfb] failed to allocate shadow buffer (%dx%d)", nxRes, nyRes);
++			pthread_mutex_unlock(&m_drm->lock);
++			return -1;
++		}
++		memset(new_shadow, 0, new_size);
++		if (m_drm->shadow_buf)
++			free(m_drm->shadow_buf);
++		m_drm->shadow_buf = static_cast<unsigned char *>(new_shadow);
++		m_drm->shadow_size = new_size;
++	}
++	else
++	{
++		memset(m_drm->shadow_buf, 0, new_size);
++	}
++	m_lfb_base = m_drm->shadow_buf;
++	lfb = m_lfb_base;
++
++	free(m_drm->scale_x_lut);
++	free(m_drm->scale_y_lut);
++	free(m_drm->scale_row_buf);
++	m_drm->scale_x_lut = NULL;
++	m_drm->scale_y_lut = NULL;
++	m_drm->scale_row_buf = NULL;
++
++	/* Ensure base CRTC mode is active on a full-screen ARGB8888 buffer */
++	uint32_t mw = m_drm->mode.hdisplay;
++	uint32_t mh = m_drm->mode.vdisplay;
++
++	if (!m_drm->base_buf.fb_id)
++	{
++		if (drmCreateDumb(m_drm->fd, mw, mh, &m_drm->base_buf) != 0)
++		{
++			pthread_mutex_unlock(&m_drm->lock);
++			return -1;
++		}
++	}
++	if (!m_drm->mode_set)
++	{
++		if (drmSetCrtcRetry(m_drm->fd, m_drm->crtc_id, m_drm->base_buf.fb_id, m_drm->conn_id, &m_drm->mode) != 0)
++		{
++			eDebug("[drmfb] drmModeSetCrtc failed: %m");
++			pthread_mutex_unlock(&m_drm->lock);
++			return -1;
++		}
++		m_drm->mode_set = true;
++	}
++	else
++	{
++		/* Park CRTC on base_buf while recreating bufs[0..1] */
++		drmModeSetCrtc(m_drm->fd, m_drm->crtc_id, m_drm->base_buf.fb_id, 0, 0, &m_drm->conn_id, 1, &m_drm->mode);
++	}
++
++	drmDestroyDumb(m_drm->fd, &m_drm->bufs[0]);
++	drmDestroyDumb(m_drm->fd, &m_drm->bufs[1]);
++	m_drm->front_idx = 0;
++	m_drm->use_scaled_plane = false;
++
++	bool exact_match = (static_cast<uint32_t>(nxRes) == mw && static_cast<uint32_t>(nyRes) == mh);
++	const char *hw_scale_env = getenv("ENIGMA_DRM_HW_SCALE");
++	bool try_hw_scale = (hw_scale_env && hw_scale_env[0] == '1');
++
++	if (!exact_match && try_hw_scale && m_drm->primary_plane_id)
++	{
++		/* Optional hardware OSD1 scaling via primary plane SetPlane (off by default: Meson6 OSD1 scaler corrupts 720x576->1920x1080 stride) */
++		if (drmCreateDumb(m_drm->fd, static_cast<uint32_t>(nxRes), static_cast<uint32_t>(nyRes), &m_drm->bufs[0]) == 0 &&
++		    drmCreateDumb(m_drm->fd, static_cast<uint32_t>(nxRes), static_cast<uint32_t>(nyRes), &m_drm->bufs[1]) == 0)
++		{
++			if (drmModeSetPlane(m_drm->fd, m_drm->primary_plane_id, m_drm->crtc_id,
++				m_drm->bufs[0].fb_id, 0,
++				0, 0, mw, mh,
++				0, 0, static_cast<uint32_t>(nxRes) << 16, static_cast<uint32_t>(nyRes) << 16) == 0)
++			{
++				m_drm->use_scaled_plane = true;
++				eDebug("[drmfb] hardware OSD1 scaling %dx%d -> %ux%u active", nxRes, nyRes, mw, mh);
++			}
++			else
++			{
++				eDebug("[drmfb] hardware OSD1 scaling %dx%d -> %ux%u rejected (%m), using CPU LUT scale", nxRes, nyRes, mw, mh);
++				drmDestroyDumb(m_drm->fd, &m_drm->bufs[0]);
++				drmDestroyDumb(m_drm->fd, &m_drm->bufs[1]);
++			}
++		}
++		else
++		{
++			drmDestroyDumb(m_drm->fd, &m_drm->bufs[0]);
++			drmDestroyDumb(m_drm->fd, &m_drm->bufs[1]);
++		}
++	}
++
++	if (!m_drm->use_scaled_plane)
++	{
++		if (drmCreateDumb(m_drm->fd, mw, mh, &m_drm->bufs[0]) != 0 ||
++		    drmCreateDumb(m_drm->fd, mw, mh, &m_drm->bufs[1]) != 0)
++		{
++			drmDestroyDumb(m_drm->fd, &m_drm->bufs[0]);
++			drmDestroyDumb(m_drm->fd, &m_drm->bufs[1]);
++			pthread_mutex_unlock(&m_drm->lock);
++			return -1;
++		}
++		drmModeSetCrtc(m_drm->fd, m_drm->crtc_id, m_drm->bufs[0].fb_id, 0, 0, &m_drm->conn_id, 1, &m_drm->mode);
++
++		if (!exact_match)
++		{
++			m_drm->scale_x_lut = static_cast<uint32_t *>(malloc(mw * sizeof(uint32_t)));
++			m_drm->scale_y_lut = static_cast<uint32_t *>(malloc(mh * sizeof(uint32_t)));
++			m_drm->scale_row_buf = static_cast<uint32_t *>(malloc(mw * sizeof(uint32_t)));
++			if (m_drm->scale_x_lut && m_drm->scale_y_lut)
++			{
++				for (uint32_t x = 0; x < mw; ++x)
++					m_drm->scale_x_lut[x] = (x * static_cast<uint32_t>(nxRes)) / mw;
++				for (uint32_t y = 0; y < mh; ++y)
++					m_drm->scale_y_lut[y] = (y * static_cast<uint32_t>(nyRes)) / mh;
++				eDebug("[drmfb] CPU LUT scaling %dx%d -> %ux%u active", nxRes, nyRes, mw, mh);
++			}
++		}
++	}
++
++	xRes = nxRes;
++	yRes = nyRes;
++	bpp = 32;
++	stride = new_stride;
++	m_number_of_pages = 1;
++	m_phys_mem = 0;
++	m_phys_mem_base = 0;
++	m_available_total = static_cast<int>(new_size);
++	available = m_available_total;
++
++	screeninfo.xres = screeninfo.xres_virtual = static_cast<uint32_t>(nxRes);
++	screeninfo.yres = screeninfo.yres_virtual = static_cast<uint32_t>(nyRes);
++	screeninfo.bits_per_pixel = 32;
++	screeninfo.transp.offset = 24; screeninfo.transp.length = 8;
++	screeninfo.red.offset = 16;    screeninfo.red.length = 8;
++	screeninfo.green.offset = 8;   screeninfo.green.length = 8;
++	screeninfo.blue.offset = 0;    screeninfo.blue.length = 8;
++
++	pthread_mutex_unlock(&m_drm->lock);
++	blit();
++	return 0;
++}
++
++void fbClass::getMode(int &xres, int &yres, int &nbpp)
++{
++	xres = screeninfo.xres;
++	yres = screeninfo.yres;
++	nbpp = screeninfo.bits_per_pixel;
++}
++
++int fbClass::setOffset(int)
++{
++	return 0;
++}
++
++int fbClass::waitVSync()
++{
++	if (!m_drm || m_drm->fd < 0)
++		return -1;
++	drmVBlank vbl = {};
++	vbl.request.type = DRM_VBLANK_RELATIVE;
++	vbl.request.sequence = 1;
++	return drmWaitVBlank(m_drm->fd, &vbl);
++}
++
++void fbClass::blit()
++{
++	if (locked || !m_drm || m_drm->fd < 0 || !lfb)
++		return;
++
++	pthread_mutex_lock(&m_drm->lock);
++
++	int back = 1 - m_drm->front_idx;
++	DrmDumbBuf *dst = &m_drm->bufs[back];
++	if (!dst->map || !dst->fb_id)
++	{
++		pthread_mutex_unlock(&m_drm->lock);
++		return;
++	}
++
++	if (dst->width == static_cast<uint32_t>(xRes) && dst->height == static_cast<uint32_t>(yRes))
++	{
++		if (dst->pitch == static_cast<uint32_t>(stride))
++		{
++			memcpy(dst->map, lfb, static_cast<size_t>(stride) * static_cast<size_t>(yRes));
++		}
++		else
++		{
++			for (int y = 0; y < yRes; ++y)
++				memcpy(dst->map + static_cast<size_t>(y) * dst->pitch,
++					lfb + static_cast<size_t>(y) * static_cast<size_t>(stride),
++					static_cast<size_t>(stride));
++		}
++	}
++	else if (m_drm->scale_x_lut && m_drm->scale_y_lut)
++	{
++		const uint32_t *src_base = reinterpret_cast<const uint32_t *>(lfb);
++		uint32_t src_pitch_px = static_cast<uint32_t>(stride) / 4;
++		uint32_t *row_buf = m_drm->scale_row_buf;
++		uint32_t last_sy = UINT32_MAX;
++		size_t row_bytes = static_cast<size_t>(dst->width) * 4;
++		for (uint32_t dy = 0; dy < dst->height; ++dy)
++		{
++			uint32_t sy = m_drm->scale_y_lut[dy];
++			uint8_t *dst_row = dst->map + static_cast<size_t>(dy) * dst->pitch;
++			if (row_buf)
++			{
++				if (sy != last_sy)
++				{
++					const uint32_t *src_row = src_base + sy * src_pitch_px;
++					for (uint32_t dx = 0; dx < dst->width; ++dx)
++						row_buf[dx] = src_row[m_drm->scale_x_lut[dx]];
++					last_sy = sy;
++				}
++				memcpy(dst_row, row_buf, row_bytes);
++			}
++			else
++			{
++				const uint32_t *src_row = src_base + sy * src_pitch_px;
++				uint32_t *dst_px = reinterpret_cast<uint32_t *>(dst_row);
++				for (uint32_t dx = 0; dx < dst->width; ++dx)
++					dst_px[dx] = src_row[m_drm->scale_x_lut[dx]];
++			}
++		}
++	}
++
++	if (m_drm->use_scaled_plane && m_drm->primary_plane_id)
++	{
++		drmModeSetPlane(m_drm->fd, m_drm->primary_plane_id, m_drm->crtc_id,
++			dst->fb_id, 0,
++			0, 0, m_drm->mode.hdisplay, m_drm->mode.vdisplay,
++			0, 0, static_cast<uint32_t>(xRes) << 16, static_cast<uint32_t>(yRes) << 16);
++		m_drm->front_idx = back;
++		pthread_mutex_unlock(&m_drm->lock);
++		return;
++	}
++
++	if (m_drm->use_page_flip)
++	{
++		bool flip_done = false;
++		if (drmModePageFlip(m_drm->fd, m_drm->crtc_id, dst->fb_id, DRM_MODE_PAGE_FLIP_EVENT, &flip_done) == 0)
++		{
++			struct pollfd pfd = {};
++			pfd.fd = m_drm->fd;
++			pfd.events = POLLIN;
++			drmEventContext evctx = {};
++			evctx.version = 2;
++			evctx.page_flip_handler = drmOnPageFlip;
++			while (!flip_done)
++			{
++				int pr = poll(&pfd, 1, 100);
++				if (pr > 0 && (pfd.revents & POLLIN))
++					drmHandleEvent(m_drm->fd, &evctx);
++				else
++					break;
++			}
++			m_drm->front_idx = back;
++			pthread_mutex_unlock(&m_drm->lock);
++			return;
++		}
++		m_drm->use_page_flip = false;
++	}
++
++	drmModeSetCrtc(m_drm->fd, m_drm->crtc_id, dst->fb_id, 0, 0, &m_drm->conn_id, 1, &m_drm->mode);
++	m_drm->front_idx = back;
++	pthread_mutex_unlock(&m_drm->lock);
++}
++
++fbClass::~fbClass()
++{
++	if (m_drm)
++	{
++		pthread_mutex_lock(&m_drm->lock);
++		if (m_drm->fd >= 0)
++		{
++			if (m_drm->mode_set && m_drm->saved_crtc && m_drm->saved_crtc->buffer_id)
++			{
++				drmModeSetCrtc(m_drm->fd, m_drm->saved_crtc->crtc_id, m_drm->saved_crtc->buffer_id,
++					m_drm->saved_crtc->x, m_drm->saved_crtc->y,
++					&m_drm->conn_id, 1, &m_drm->saved_crtc->mode);
++			}
++			drmDestroyDumb(m_drm->fd, &m_drm->bufs[0]);
++			drmDestroyDumb(m_drm->fd, &m_drm->bufs[1]);
++			drmDestroyDumb(m_drm->fd, &m_drm->base_buf);
++			if (m_drm->saved_crtc)
++				drmModeFreeCrtc(m_drm->saved_crtc);
++			close(m_drm->fd);
++		}
++		free(m_drm->scale_x_lut);
++		free(m_drm->scale_y_lut);
++		free(m_drm->scale_row_buf);
++		free(m_drm->shadow_buf);
++		pthread_mutex_unlock(&m_drm->lock);
++		pthread_mutex_destroy(&m_drm->lock);
++		delete m_drm;
++		m_drm = NULL;
++	}
++	fbFd = -1;
++	lfb = m_lfb_base = NULL;
++	showConsole(1);
++}
++
++int fbClass::PutCMAP()
++{
++	return 0;
++}
++
++int fbClass::lock()
++{
++	if (locked)
++		return -1;
++	locked = 1;
++	return fbFd;
++}
++
++void fbClass::unlock()
++{
++	if (!locked)
++		return;
++	locked = 0;
++	blit();
++}
++
++void fbClass::enableManualBlit()
++{
++	m_manual_blit = 1;
++}
++
++void fbClass::disableManualBlit()
++{
++	m_manual_blit = 1;
++}
++
++#else /* !HAVE_DRMFB */
++
+ #ifdef HAVE_HIFBLAYER
+ #include "hifb.h"
+ #endif
+@@ -388,3 +1232,5 @@ void fbClass::disableManualBlit()
+ 		m_manual_blit = 0;
+ }
+ 
++#endif /* HAVE_DRMFB */
++
+diff --git a/lib/gdi/fb.h b/lib/gdi/fb.h
+index 1ca688b..648a93a 100644
+--- a/lib/gdi/fb.h
++++ b/lib/gdi/fb.h
+@@ -3,11 +3,16 @@
+ 
+ #include <lib/base/eerror.h>
+ #include <linux/fb.h>
++#include <stdint.h>
+ 
+ #ifndef FB_DEV
+ # define FB_DEV "/dev/fb0"
+ #endif
+ 
++#if defined(HAVE_DRMFB) && !defined(SWIG)
++struct DrmFbState;
++#endif
++
+ class fbClass
+ {
+ 	int fbFd;
+@@ -25,6 +30,9 @@ class fbClass
+ 	int m_phys_mem_base;
+ 	unsigned char *m_lfb_base;
+ 	int m_available_total;
++#if defined(HAVE_DRMFB) && !defined(SWIG)
++	DrmFbState *m_drm;
++#endif
+ #ifdef SWIG
+ 	fbClass(const char *fb=FB_DEV);
+ 	~fbClass();
+@@ -54,6 +62,13 @@ public:
+ 
+ 			// low level gfx stuff
+ 	int PutCMAP();
++#ifdef HAVE_DRMFB
++	static int getDrmFd();
++	static uint32_t getDrmCrtcId();
++	static uint32_t getDrmOverlayPlaneId();
++	static uint32_t getDrmModeWidth();
++	static uint32_t getDrmModeHeight();
++#endif
+ #endif
+ 	static fbClass *getInstance();
+ 
