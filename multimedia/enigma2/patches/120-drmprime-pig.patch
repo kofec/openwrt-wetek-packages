@@ -1,0 +1,217 @@
+eServiceDrmPrime: scale video into PiG window via eVideoWidget
+
+Skins such as PLi-FullNightHD render a Picture-in-Graphics (PiG) cutout
+in the OSD and ask eVideoWidget to move and scale decoder 0 through
+/proc/stb/vmpeg/0/dst_*. On WeTek Play 1 (mainline Linux 6.12) those
+procfs files do not exist, so eServiceDrmPrime kept rendering full-screen
+on VD1 and the PiG cutout only showed a cropped corner of the picture.
+
+Track the active decoder-0 destination rectangle in fbClass (using exact
+desktop coordinates from eVideoWidget::updatePosition) and fit each frame
+into that box on the DRM overlay plane (meson_overlay supports up to 5x
+hardware downscaling). Hide the plane for tiny dummy PiG widgets (e.g.
+4x3 used by plugins to blank video).
+diff --git a/lib/gdi/fb.cpp b/lib/gdi/fb.cpp
+index 2c11a86..9f2e3b4 100644
+--- a/lib/gdi/fb.cpp
++++ b/lib/gdi/fb.cpp
+@@ -399,6 +399,55 @@ void fbClass::drmUnlock()
+ 		pthread_mutex_unlock(&instance->m_drm->lock);
+ }
+ 
++struct DrmVideoRect
++{
++	int left;
++	int top;
++	int width;
++	int height;
++	int ref_w;
++	int ref_h;
++};
++
++static pthread_mutex_t drm_video_rect_lock = PTHREAD_MUTEX_INITIALIZER;
++static DrmVideoRect drm_video_rect = { 0, 0, 0, 0, 0, 0 };
++
++void fbClass::setDrmVideoRect(int left, int top, int width, int height, int ref_w, int ref_h)
++{
++	DrmVideoRect next = { 0, 0, 0, 0, 0, 0 };
++	if (width > 0 && height > 0 && ref_w > 0 && ref_h > 0)
++		next = { left, top, width, height, ref_w, ref_h };
++
++	bool changed = false;
++	pthread_mutex_lock(&drm_video_rect_lock);
++	if (memcmp(&drm_video_rect, &next, sizeof(next)) != 0)
++	{
++		drm_video_rect = next;
++		changed = true;
++	}
++	pthread_mutex_unlock(&drm_video_rect_lock);
++
++	if (changed)
++		eDebug("[drmfb] video rect %d,%d %dx%d (ref %dx%d)",
++			next.left, next.top, next.width, next.height, next.ref_w, next.ref_h);
++}
++
++bool fbClass::getDrmVideoRect(int &left, int &top, int &width, int &height, int &ref_w, int &ref_h)
++{
++	pthread_mutex_lock(&drm_video_rect_lock);
++	DrmVideoRect r = drm_video_rect;
++	pthread_mutex_unlock(&drm_video_rect_lock);
++	if (r.width <= 0 || r.height <= 0 || r.ref_w <= 0 || r.ref_h <= 0)
++		return false;
++	left = r.left;
++	top = r.top;
++	width = r.width;
++	height = r.height;
++	ref_w = r.ref_w;
++	ref_h = r.ref_h;
++	return true;
++}
++
+ fbClass::fbClass(const char *fb)
+ {
+ 	(void)fb;
+diff --git a/lib/gdi/fb.h b/lib/gdi/fb.h
+index c781bd1..57b9ff6 100644
+--- a/lib/gdi/fb.h
++++ b/lib/gdi/fb.h
+@@ -71,6 +71,8 @@ public:
+ 	/* serialise plane updates from other threads with blit() */
+ 	static void drmLock();
+ 	static void drmUnlock();
++	static void setDrmVideoRect(int left, int top, int width, int height, int ref_w, int ref_h);
++	static bool getDrmVideoRect(int &left, int &top, int &width, int &height, int &ref_w, int &ref_h);
+ #endif
+ #endif
+ 	static fbClass *getInstance();
+diff --git a/lib/gui/evideo.cpp b/lib/gui/evideo.cpp
+index 878c39f..dc7ae57 100644
+--- a/lib/gui/evideo.cpp
++++ b/lib/gui/evideo.cpp
+@@ -1,6 +1,9 @@
+ #include <lib/base/cfile.h>
+ #include <lib/gui/evideo.h>
+ #include <lib/gui/ewidgetdesktop.h>
++#ifdef HAVE_DRMFB
++#include <lib/gdi/fb.h>
++#endif
+ 
+ ePtr<eTimer> eVideoWidget::fullsizeTimer;
+ int eVideoWidget::pendingFullsize = 0;
+@@ -57,6 +60,9 @@ void eVideoWidget::setFullScreenPosition(eRect pos)
+ 	posFullsizeWidth = pos.width();
+ 	posFullsizeHeight = pos.height();
+ 	setPosition(0, posFullsizeLeft, posFullsizeTop, posFullsizeWidth, posFullsizeHeight);
++#ifdef HAVE_DRMFB
++	fbClass::setDrmVideoRect(posFullsizeLeft, posFullsizeTop, posFullsizeWidth, posFullsizeHeight, 720, 576);
++#endif
+ }
+ 
+ void eVideoWidget::writeProc(const std::string &filename, int value)
+@@ -85,6 +91,10 @@ void eVideoWidget::setFullsize(bool force)
+ 		if (force || (pendingFullsize & (1 << decoder)))
+ 		{
+ 			eVideoWidget::setPosition(decoder, posFullsizeLeft, posFullsizeTop, posFullsizeWidth, posFullsizeHeight);
++#ifdef HAVE_DRMFB
++			if (decoder == 0)
++				fbClass::setDrmVideoRect(posFullsizeLeft, posFullsizeTop, posFullsizeWidth, posFullsizeHeight, 720, 576);
++#endif
+ 			pendingFullsize &= ~(1 << decoder);
+ 		}
+ 	}
+@@ -130,6 +140,10 @@ void eVideoWidget::updatePosition(int disable)
+ 	if (!disable)
+ 	{
+ 		setPosition(m_decoder, left, top, width, height);
++#ifdef HAVE_DRMFB
++		if (m_decoder == 0)
++			fbClass::setDrmVideoRect(pos.left(), pos.top(), pos.width(), pos.height(), m_fb_size.width(), m_fb_size.height());
++#endif
+ 		pendingFullsize &= ~(1 << m_decoder);
+ 		m_state |= 8;
+ 	}
+diff --git a/lib/service/servicedrmprime.cpp b/lib/service/servicedrmprime.cpp
+index 26824de..d86a516 100644
+--- a/lib/service/servicedrmprime.cpp
++++ b/lib/service/servicedrmprime.cpp
+@@ -880,6 +880,33 @@ void eServiceDrmPrime::showFrame(AVFrame *frame)
+ 
+ 	updateVideoInfo(frame);
+ 
++	uint32_t sw = fbClass::getDrmModeWidth(), sh = fbClass::getDrmModeHeight();
++	if (!sw || !sh)
++		return;
++	int bx = 0, by = 0;
++	uint32_t bw = sw, bh = sh;
++	int vx = 0, vy = 0, vw = 0, vh = 0, vref_w = 0, vref_h = 0;
++	bool pig = fbClass::getDrmVideoRect(vx, vy, vw, vh, vref_w, vref_h);
++	if (pig)
++	{
++		bx = (int)((int64_t)vx * sw / vref_w);
++		by = (int)((int64_t)vy * sh / vref_h);
++		int rx = (int)((int64_t)(vx + vw) * sw / vref_w);
++		int ry = (int)((int64_t)(vy + vh) * sh / vref_h);
++		if (bx < 0) bx = 0;
++		if (by < 0) by = 0;
++		if (rx > (int)sw) rx = (int)sw;
++		if (ry > (int)sh) ry = (int)sh;
++		bw = rx > bx ? (uint32_t)(rx - bx) : 0;
++		bh = ry > by ? (uint32_t)(ry - by) : 0;
++		/* skins hide video with tiny dummy PiG widgets (e.g. 4x3) */
++		if (bw < 16 || bh < 16)
++		{
++			hideVideo();
++			return;
++		}
++	}
++
+ 	ShownFrame s;
+ 	uint32_t obj_handles[AV_DRM_MAX_PLANES] = {0};
+ 	for (int i = 0; i < desc->nb_objects && i < AV_DRM_MAX_PLANES; ++i)
+@@ -922,21 +949,38 @@ void eServiceDrmPrime::showFrame(AVFrame *frame)
+ 		return;
+ 	}
+ 
+-	/* fit the picture into the screen, keeping the display aspect */
+-	uint32_t sw = fbClass::getDrmModeWidth(), sh = fbClass::getDrmModeHeight();
++	/* fit the picture into the target box (PiG or full screen), keeping DAR */
+ 	double dar = (double)w / h;
+ 	if (frame->sample_aspect_ratio.num > 0 && frame->sample_aspect_ratio.den > 0)
+ 		dar *= av_q2d(frame->sample_aspect_ratio);
+-	uint32_t dw = sw, dh = sh;
+-	if (dar > (double)sw / sh)
+-		dh = ((uint32_t)(sw / dar + 0.5)) & ~1u;
++	uint32_t dw = bw, dh = bh;
++	if (dar > (double)bw / bh)
++	{
++		uint32_t h_fit = (uint32_t)(bw / dar + 0.5);
++		if (h_fit < bh)
++			dh = h_fit & ~1u;
++	}
+ 	else
+-		dw = ((uint32_t)(sh * dar + 0.5)) & ~1u;
+-	int dx = (int)(sw - dw) / 2, dy = (int)(sh - dh) / 2;
++	{
++		uint32_t w_fit = (uint32_t)(bh * dar + 0.5);
++		if (w_fit < bw)
++			dw = w_fit & ~1u;
++	}
++	if (dw < 2) dw = 2;
++	if (dh < 2) dh = 2;
++	int dx = bx + (int)(bw - dw) / 2;
++	int dy = by + (int)(bh - dh) / 2;
++
++	/* meson_overlay rejects > 5x downscale; clamp src size without non-zero crop offset */
++	uint32_t src_w = (uint32_t)w, src_h = (uint32_t)h;
++	if (src_w > dw * 5)
++		src_w = dw * 5;
++	if (src_h > dh * 5)
++		src_h = dh * 5;
+ 
+ 	fbClass::drmLock();
+ 	int ret = drmModeSetPlane(fd, plane, crtc, s.fb_id, 0, dx, dy, dw, dh,
+-		0, 0, (uint32_t)w << 16, (uint32_t)h << 16);
++		0, 0, src_w << 16, src_h << 16);
+ 	fbClass::drmUnlock();
+ 	if (ret)
+ 	{
