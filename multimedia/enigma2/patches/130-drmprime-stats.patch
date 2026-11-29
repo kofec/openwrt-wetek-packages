@@ -1,0 +1,224 @@
+eServiceDrmPrime: one statistics line a second
+
+To tell where a visible stall of the picture comes from (the stream from
+the receiver, the V4L2 decoder, the audio clock or ALSA), the video thread
+logs once a second: frames received from the decoder and shown, frames
+dropped as late (and by how much), clock discontinuities, the longest gap
+between shown frames, decoded frames and demuxed packets, the longest wait
+for the clock, the demuxed amount, both packet queues, ALSA writes,
+recoveries and failures, the longest blocking write, the ALSA delay and the
+largest jump of the audio clock.
+
+--- a/lib/service/servicedrmprime.h
++++ b/lib/service/servicedrmprime.h
+@@ -71,6 +71,7 @@
+ 	~eDrmPacketQueue() { flush(); }
+ 	bool push(AVPacket *pkt); /* takes ownership, false when aborted */
+ 	AVPacket *pop(); /* blocks, nullptr when aborted */
++	size_t size();
+ 	void abort();
+ 	void flush();
+ private:
+@@ -148,6 +149,7 @@
+ 	void releaseShown(ShownFrame &s);
+ 	void hideVideo();
+ 	void updateVideoInfo(const AVFrame *frame);
++	void logStats();
+ 
+ 	void setClock(double pts);
+ 	bool getClock(double &clock);
+@@ -209,6 +211,21 @@
+ 	std::atomic<int> m_width, m_height, m_aspect, m_framerate, m_progressive;
+ 
+ 	ShownFrame m_shown[2]; /* [0] on screen, [1] previous (still latched) */
++
++	/*
++	 * Statistics, one line a second from the video thread (logStats()):
++	 * where a visible stall comes from - stream, decoder, clock or ALSA.
++	 * Counters are reset with every line, gaps and maxima are per line.
++	 */
++	std::atomic<int> m_st_shown{0}, m_st_frames{0}, m_st_late{0}, m_st_disc{0};
++	std::atomic<int> m_st_alsa_writes{0}, m_st_alsa_recover{0}, m_st_alsa_fail{0};
++	std::atomic<int> m_st_alsa_delay_ms{0};
++	std::atomic<int64_t> m_st_read_bytes{0};
++	std::atomic<int64_t> m_st_late_max_us{0}, m_st_wait_max_us{0};
++	std::atomic<int64_t> m_st_show_gap_max_us{0}, m_st_recv_gap_max_us{0}, m_st_read_gap_max_us{0};
++	std::atomic<int64_t> m_st_alsa_block_max_us{0}, m_st_clock_jump_max_us{0};
++	int64_t m_st_last_show_us = 0, m_st_last_recv_us = 0, m_st_last_log_us = 0; /* video thread */
++	int64_t m_st_last_read_us = 0; /* demux thread */
+ };
+ 
+ #endif
+--- a/lib/service/servicedrmprime.cpp
++++ b/lib/service/servicedrmprime.cpp
+@@ -77,6 +77,19 @@
+ 	return pkt;
+ }
+ 
++size_t eDrmPacketQueue::size()
++{
++	std::lock_guard<std::mutex> lock(m_mutex);
++	return m_queue.size();
++}
++
++static void atomicMax(std::atomic<int64_t> &a, int64_t v)
++{
++	int64_t cur = a.load();
++	while (v > cur && !a.compare_exchange_weak(cur, v))
++		;
++}
++
+ void eDrmPacketQueue::abort()
+ {
+ 	std::lock_guard<std::mutex> lock(m_mutex);
+@@ -604,6 +617,13 @@
+ 			}
+ 			break;
+ 		}
++		{
++			int64_t now = monotonicUs();
++			if (m_st_last_read_us)
++				atomicMax(m_st_read_gap_max_us, now - m_st_last_read_us);
++			m_st_last_read_us = now;
++			m_st_read_bytes += pkt->size;
++		}
+ 		int ai = m_audio_index;
+ 		if (pkt->stream_index == m_video_stream)
+ 		{
+@@ -715,6 +735,13 @@
+ 	int ret = avcodec_receive_frame(ctx, frame);
+ 	if (ret < 0)
+ 		return ret;
++	{
++		int64_t now = monotonicUs();
++		m_st_frames++;
++		if (m_st_last_recv_us)
++			atomicMax(m_st_recv_gap_max_us, now - m_st_last_recv_us);
++		m_st_last_recv_us = now;
++	}
+ 	double pts = ptsToSeconds(frame->best_effort_timestamp, m_vtb);
+ 	if (!m_video_ready)
+ 	{
+@@ -728,9 +755,13 @@
+ 		av_frame_unref(frame);
+ 		return 0;
+ 	}
+-	if (waitForPts(pts))
++	int64_t wait0 = monotonicUs();
++	bool show = waitForPts(pts);
++	atomicMax(m_st_wait_max_us, monotonicUs() - wait0);
++	if (show)
+ 		showFrame(frame);
+ 	av_frame_unref(frame);
++	logStats();
+ 	return 0;
+ }
+ 
+@@ -766,18 +797,50 @@
+ 		if (diff > 3.0 || diff < -3.0)
+ 		{
+ 			/* discontinuity: show it, the audio clock will follow */
++			m_st_disc++;
+ 			if (!m_clock_from_audio)
+ 				setClock(pts);
+ 			return true;
+ 		}
+ 		if (diff < -0.25)
++		{
++			m_st_late++;
++			atomicMax(m_st_late_max_us, (int64_t)(-diff * 1000000));
+ 			return false; /* late, drop */
++		}
+ 		if (diff <= 0.004)
+ 			return true;
+ 		usleep((useconds_t)((diff > 0.05 ? 0.05 : diff) * 1000000));
+ 	}
+ }
+ 
++void eServiceDrmPrime::logStats()
++{
++	int64_t now = monotonicUs();
++	if (!m_st_last_log_us)
++	{
++		m_st_last_log_us = now;
++		return;
++	}
++	if (now - m_st_last_log_us < 1000000)
++		return;
++	double secs = (now - m_st_last_log_us) / 1000000.0;
++	m_st_last_log_us = now;
++	eDebug("[eServiceDrmPrime] stats %.1fs: shown %d recv %d late %d/%lldms disc %d | "
++		"gap show %lld recv %lld read %lld wait %lld ms | read %lld KiB vq %zu aq %zu | "
++		"alsa w %d rec %d fail %d blk %lld ms delay %d ms jump %lld ms",
++		secs, m_st_shown.exchange(0), m_st_frames.exchange(0), m_st_late.exchange(0),
++		(long long)(m_st_late_max_us.exchange(0) / 1000), m_st_disc.exchange(0),
++		(long long)(m_st_show_gap_max_us.exchange(0) / 1000),
++		(long long)(m_st_recv_gap_max_us.exchange(0) / 1000),
++		(long long)(m_st_read_gap_max_us.exchange(0) / 1000),
++		(long long)(m_st_wait_max_us.exchange(0) / 1000),
++		(long long)(m_st_read_bytes.exchange(0) / 1024), m_vq.size(), m_aq.size(),
++		m_st_alsa_writes.exchange(0), m_st_alsa_recover.exchange(0), m_st_alsa_fail.exchange(0),
++		(long long)(m_st_alsa_block_max_us.exchange(0) / 1000), m_st_alsa_delay_ms.load(),
++		(long long)(m_st_clock_jump_max_us.exchange(0) / 1000));
++}
++
+ void eServiceDrmPrime::updateVideoInfo(const AVFrame *frame)
+ {
+ 	bool size_changed = frame->width != m_width || frame->height != m_height;
+@@ -932,6 +995,14 @@
+ 		return;
+ 	}
+ 
++	{
++		int64_t now = monotonicUs();
++		m_st_shown++;
++		if (m_st_last_show_us)
++			atomicMax(m_st_show_gap_max_us, now - m_st_last_show_us);
++		m_st_last_show_us = now;
++	}
++
+ 	/* keep the frame (and with it the V4L2 buffer) until two newer frames
+ 	 * were shown: VD1 latches the address in the vsync interrupt */
+ 	s.frame = av_frame_clone(frame);
+@@ -1160,17 +1231,23 @@
+ 			int left = n;
+ 			while (left > 0 && !m_stop)
+ 			{
++				int64_t write0 = monotonicUs();
+ 				snd_pcm_sframes_t w = snd_pcm_writei(pcm, p, left);
++				atomicMax(m_st_alsa_block_max_us, monotonicUs() - write0);
+ 				if (w < 0)
+ 				{
++					m_st_alsa_recover++;
++					eDebug("[eServiceDrmPrime] ALSA write: %s, recovering", snd_strerror((int)w));
+ 					w = snd_pcm_recover(pcm, (int)w, 1);
+ 					if (w < 0)
+ 					{
++						m_st_alsa_fail++;
+ 						eWarning("[eServiceDrmPrime] ALSA write: %s", snd_strerror((int)w));
+ 						break;
+ 					}
+ 					continue;
+ 				}
++				m_st_alsa_writes++;
+ 				p += w * 2;
+ 				left -= (int)w;
+ 			}
+@@ -1179,11 +1256,16 @@
+ 				snd_pcm_sframes_t delay = 0;
+ 				if (snd_pcm_delay(pcm, &delay) < 0 || delay < 0)
+ 					delay = 0;
++				double audio_clock = pts + dur - (double)delay / kAudioRate;
++				double old_clock;
++				if (getClock(old_clock))
++					atomicMax(m_st_clock_jump_max_us, (int64_t)(std::fabs(audio_clock - old_clock) * 1000000));
++				m_st_alsa_delay_ms = (int)(delay * 1000 / kAudioRate);
+ 				{
+ 					std::lock_guard<std::mutex> lock(m_clock_mutex);
+ 					m_clock_from_audio = true;
+ 				}
+-				setClock(pts + dur - (double)delay / kAudioRate);
++				setClock(audio_clock);
+ 			}
+ 		}
+ 	}
