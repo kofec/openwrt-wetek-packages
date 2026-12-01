@@ -1,0 +1,38 @@
+HDMI-CEC: stop mapping CEC power keys to KEY_MENU
+
+The power keys of a CEC remote (Power 0x40, Power Toggle Function 0x6b,
+Power Off Function 0x6c, Power On Function 0x6d) had no case in
+eHdmiCEC::translateKey() and fell through to default: KEY_MENU (0x8b),
+opening the menu when awake or producing UnhandledKey in standby.
+
+Return 0 for these four codes and skip dispatching a translated code of 0
+to eRCDevice listeners. The raw 0x44 User Control Pressed message is still
+emitted via eHdmiCEC::messageReceived so Python (e.g. WeTekCEC) can decide
+whether to wake, sleep, or ignore them.
+
+diff --git a/lib/driver/hdmi_cec.cpp b/lib/driver/hdmi_cec.cpp
+index f55044a..b8c3e12 100644
+--- a/lib/driver/hdmi_cec.cpp
++++ b/lib/driver/hdmi_cec.cpp
+@@ -397,6 +397,8 @@ void eHdmiCEC::hdmiEvent(int what)
+ 					case 0x45: /* key released */
+ 					{
+ 						long code = translateKey(pressedkey);
++						if (!code)
++							break; /* not a direct key, handled in Python */
+ 						if (keypressed) code |= 0x80000000;
+ 						for (std::list<eRCDevice*>::iterator i(listeners.begin()); i != listeners.end(); ++i)
+ 						{
+@@ -522,6 +524,12 @@ long eHdmiCEC::translateKey(unsigned char code)
+ 		case 0x74:
+ 			key = 0x190;
+ 			break;
++		case 0x40: /* Power */
++		case 0x6b: /* Power Toggle Function */
++		case 0x6c: /* Power Off Function */
++		case 0x6d: /* Power On Function */
++			/* no direct key: handled via messageReceived (e.g. WeTekCEC) */
++			break;
+ 		default:
+ 			key = 0x8b;
+ 			break;
