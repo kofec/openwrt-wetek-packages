@@ -1,0 +1,271 @@
+eServiceDrmPrime: larger buffers, live pacing and overflow guard (r15)
+
+On 1080i field-coded TV (50 packets/s) the 200-packet video queue held only
+~4 s, which was already filled by the initial stream probe and nBox startup
+burst (~5.6 MB in the first second). With zero headroom left, normal VBR/TCP
+bursts blocked demuxThread() on m_vq.push(), stalling TCP reads until nBox
+dropped TS packets (causing discontinuities and esparser parsing errors).
+
+Improve live buffering and pacing:
+- raise packet queue limits to m_vq(600) (~12 s of 1080i) and m_aq(800)
+- reduce probesize / max_analyze_duration to 1 MiB / 1 s for faster zaps
+  and less startup over-buffering
+- double the ALSA playback buffer from 200 ms to 400 ms (aiu-fifo-i2s
+  supports up to 1 MiB DMA buffer)
+- add gentle live buffer pacing via swr_set_compensation() (+/-0.2..0.6%,
+  deadband 1.0..2.2 s measured on the audio queue span) so startup bursts
+  and clock drift smoothly settle near ~1.5 s without audible pitch shift
+- use non-blocking pushLive() on live streams (duration == AV_NOPTS_VALUE)
+  that trims old packets to a keyframe instead of stalling TCP reads;
+  seekable/local files keep blocking backpressure
+- log buf (ms), pace (ppm) and qdrop in the per-second stats line
+--- a/lib/service/servicedrmprime.h
++++ b/lib/service/servicedrmprime.h
+@@ -70,8 +70,10 @@ public:
+ 	explicit eDrmPacketQueue(size_t max): m_max(max) {}
+ 	~eDrmPacketQueue() { flush(); }
+ 	bool push(AVPacket *pkt); /* takes ownership, false when aborted */
++	bool pushLive(AVPacket *pkt, bool trim_to_keyframe, size_t &dropped);
+ 	AVPacket *pop(); /* blocks, nullptr when aborted */
+ 	size_t size();
++	double spanSec(double tb);
+ 	void abort();
+ 	void flush();
+ private:
+@@ -179,6 +181,7 @@ private:
+ 	int m_threads_running;
+ 
+ 	AVFormatContext *m_fmt;
++	bool m_live;
+ 	int m_video_stream;
+ 	AVCodecParameters *m_vpar;
+ 	double m_vtb;
+@@ -219,7 +222,7 @@ private:
+ 	 */
+ 	std::atomic<int> m_st_shown{0}, m_st_frames{0}, m_st_late{0}, m_st_disc{0};
+ 	std::atomic<int> m_st_alsa_writes{0}, m_st_alsa_recover{0}, m_st_alsa_fail{0};
+-	std::atomic<int> m_st_alsa_delay_ms{0};
++	std::atomic<int> m_st_alsa_delay_ms{0}, m_st_buf_ms{-1}, m_st_pace_ppm{0}, m_st_qdrop{0};
+ 	std::atomic<int64_t> m_st_read_bytes{0};
+ 	std::atomic<int64_t> m_st_late_max_us{0}, m_st_wait_max_us{0};
+ 	std::atomic<int64_t> m_st_show_gap_max_us{0}, m_st_recv_gap_max_us{0}, m_st_read_gap_max_us{0};
+--- a/lib/service/servicedrmprime.cpp
++++ b/lib/service/servicedrmprime.cpp
+@@ -65,6 +65,41 @@ bool eDrmPacketQueue::push(AVPacket *pkt)
+ 	return true;
+ }
+ 
++bool eDrmPacketQueue::pushLive(AVPacket *pkt, bool trim_to_keyframe, size_t &dropped)
++{
++	std::lock_guard<std::mutex> lock(m_mutex);
++	dropped = 0;
++	if (m_abort)
++	{
++		av_packet_free(&pkt);
++		return false;
++	}
++	if (m_queue.size() >= m_max)
++	{
++		size_t min_drop = m_max / 3;
++		while (!m_queue.empty() && dropped < min_drop)
++		{
++			AVPacket *old = m_queue.front();
++			m_queue.pop_front();
++			av_packet_free(&old);
++			++dropped;
++		}
++		if (trim_to_keyframe)
++		{
++			while (!m_queue.empty() && !(m_queue.front()->flags & AV_PKT_FLAG_KEY))
++			{
++				AVPacket *old = m_queue.front();
++				m_queue.pop_front();
++				av_packet_free(&old);
++				++dropped;
++			}
++		}
++	}
++	m_queue.push_back(pkt);
++	m_cond.notify_all();
++	return true;
++}
++
+ AVPacket *eDrmPacketQueue::pop()
+ {
+ 	std::unique_lock<std::mutex> lock(m_mutex);
+@@ -83,6 +118,19 @@ size_t eDrmPacketQueue::size()
+ 	return m_queue.size();
+ }
+ 
++double eDrmPacketQueue::spanSec(double tb)
++{
++	std::lock_guard<std::mutex> lock(m_mutex);
++	if (m_queue.size() < 2 || tb <= 0.0)
++		return -1.0;
++	int64_t t0 = m_queue.front()->pts != AV_NOPTS_VALUE ? m_queue.front()->pts : m_queue.front()->dts;
++	int64_t t1 = m_queue.back()->pts != AV_NOPTS_VALUE ? m_queue.back()->pts : m_queue.back()->dts;
++	if (t0 == AV_NOPTS_VALUE || t1 == AV_NOPTS_VALUE || t1 < t0)
++		return -1.0;
++	double span = (double)(t1 - t0) * tb;
++	return span <= 60.0 ? span : -1.0;
++}
++
+ static void atomicMax(std::atomic<int64_t> &a, int64_t v)
+ {
+ 	int64_t cur = a.load();
+@@ -240,8 +288,8 @@ DEFINE_REF(eServiceDrmPrime);
+ eServiceDrmPrime::eServiceDrmPrime(const eServiceReference &ref, const std::string &url):
+ 	m_ref(ref), m_url(url), m_pump(eApp, 1), m_state(stIdle), m_stop(false),
+ 	m_threads_running(0),
+-	m_fmt(nullptr), m_video_stream(-1), m_vpar(nullptr), m_vtb(0), m_vrate(0),
+-	m_audio_index(-1), m_vq(200), m_aq(400),
++	m_fmt(nullptr), m_live(false), m_video_stream(-1), m_vpar(nullptr), m_vtb(0), m_vrate(0),
++	m_audio_index(-1), m_vq(600), m_aq(800),
+ 	m_clock_valid(false), m_clock_from_audio(false), m_clock_pts(0), m_clock_us(0),
+ 	m_video_ready(false), m_first_video_pts(NAN),
+ 	m_width(-1), m_height(-1), m_aspect(-1), m_framerate(-1), m_progressive(-1)
+@@ -499,8 +547,8 @@ bool eServiceDrmPrime::openInput()
+ 		return false;
+ 	m_fmt->interrupt_callback.callback = interruptCallback;
+ 	m_fmt->interrupt_callback.opaque = this;
+-	m_fmt->probesize = 2 * 1024 * 1024;
+-	m_fmt->max_analyze_duration = 2 * AV_TIME_BASE;
++	m_fmt->probesize = 1 * 1024 * 1024;
++	m_fmt->max_analyze_duration = 1 * AV_TIME_BASE;
+ 
+ 	AVDictionary *opts = nullptr;
+ 	av_dict_set(&opts, "rw_timeout", "10000000", 0);
+@@ -521,6 +569,9 @@ bool eServiceDrmPrime::openInput()
+ 		return false;
+ 	}
+ 
++	m_live = (m_fmt->duration == AV_NOPTS_VALUE);
++	eDebug("[eServiceDrmPrime] stream %s", m_live ? "live" : "seekable/file");
++
+ 	m_video_stream = av_find_best_stream(m_fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+ 	int best_audio = av_find_best_stream(m_fmt, AVMEDIA_TYPE_AUDIO, -1, m_video_stream, nullptr, 0);
+ 
+@@ -629,14 +680,36 @@ void eServiceDrmPrime::demuxThread()
+ 		{
+ 			AVPacket *p = av_packet_alloc();
+ 			av_packet_move_ref(p, pkt);
+-			if (!m_vq.push(p))
++			if (m_live)
++			{
++				size_t dropped = 0;
++				if (!m_vq.pushLive(p, true, dropped))
++					break;
++				if (dropped)
++				{
++					m_st_qdrop += (int)dropped;
++					eWarning("[eServiceDrmPrime] video queue overflow, dropped %zu old packets", dropped);
++				}
++			}
++			else if (!m_vq.push(p))
+ 				break;
+ 		}
+ 		else if (ai >= 0 && ai < (int)m_audio.size() && pkt->stream_index == m_audio[ai].index)
+ 		{
+ 			AVPacket *p = av_packet_alloc();
+ 			av_packet_move_ref(p, pkt);
+-			if (!m_aq.push(p))
++			if (m_live)
++			{
++				size_t dropped = 0;
++				if (!m_aq.pushLive(p, false, dropped))
++					break;
++				if (dropped)
++				{
++					m_st_qdrop += (int)dropped;
++					eWarning("[eServiceDrmPrime] audio queue overflow, dropped %zu old packets", dropped);
++				}
++			}
++			else if (!m_aq.push(p))
+ 				break;
+ 		}
+ 		else
+@@ -827,18 +900,19 @@ void eServiceDrmPrime::logStats()
+ 	double secs = (now - m_st_last_log_us) / 1000000.0;
+ 	m_st_last_log_us = now;
+ 	eDebug("[eServiceDrmPrime] stats %.1fs: shown %d recv %d late %d/%lldms disc %d | "
+-		"gap show %lld recv %lld read %lld wait %lld ms | read %lld KiB vq %zu aq %zu | "
+-		"alsa w %d rec %d fail %d blk %lld ms delay %d ms jump %lld ms",
++		"gap show %lld recv %lld read %lld wait %lld ms | read %lld KiB vq %zu aq %zu qdrop %d | "
++		"alsa w %d rec %d fail %d blk %lld ms delay %d ms jump %lld ms | buf %d ms pace %d ppm",
+ 		secs, m_st_shown.exchange(0), m_st_frames.exchange(0), m_st_late.exchange(0),
+ 		(long long)(m_st_late_max_us.exchange(0) / 1000), m_st_disc.exchange(0),
+ 		(long long)(m_st_show_gap_max_us.exchange(0) / 1000),
+ 		(long long)(m_st_recv_gap_max_us.exchange(0) / 1000),
+ 		(long long)(m_st_read_gap_max_us.exchange(0) / 1000),
+ 		(long long)(m_st_wait_max_us.exchange(0) / 1000),
+-		(long long)(m_st_read_bytes.exchange(0) / 1024), m_vq.size(), m_aq.size(),
++		(long long)(m_st_read_bytes.exchange(0) / 1024), m_vq.size(), m_aq.size(), m_st_qdrop.exchange(0),
+ 		m_st_alsa_writes.exchange(0), m_st_alsa_recover.exchange(0), m_st_alsa_fail.exchange(0),
+ 		(long long)(m_st_alsa_block_max_us.exchange(0) / 1000), m_st_alsa_delay_ms.load(),
+-		(long long)(m_st_clock_jump_max_us.exchange(0) / 1000));
++		(long long)(m_st_clock_jump_max_us.exchange(0) / 1000),
++		m_st_buf_ms.load(), m_st_pace_ppm.load());
+ }
+ 
+ void eServiceDrmPrime::updateVideoInfo(const AVFrame *frame)
+@@ -1076,7 +1150,7 @@ void eServiceDrmPrime::audioThread()
+ 	int err = snd_pcm_open(&pcm, dev, SND_PCM_STREAM_PLAYBACK, 0);
+ 	if (err >= 0)
+ 		err = snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED,
+-			2, kAudioRate, 1, 200000);
++			2, kAudioRate, 1, 400000);
+ 	if (err < 0)
+ 	{
+ 		eWarning("[eServiceDrmPrime] ALSA %s: %s", dev, snd_strerror(err));
+@@ -1098,6 +1172,8 @@ void eServiceDrmPrime::audioThread()
+ 	double next_pts = NAN;
+ 	bool started = false;
+ 	int64_t start_deadline = 0;
++	int64_t last_pace_us = 0;
++	int cur_comp = 0;
+ 
+ 	while (!m_stop)
+ 	{
+@@ -1186,6 +1262,42 @@ void eServiceDrmPrime::audioThread()
+ 				swr_rate = frame->sample_rate;
+ 				swr_fmt = frame->format;
+ 				av_channel_layout_copy(&swr_layout, &frame->ch_layout);
++				cur_comp = 0;
++				m_st_pace_ppm = 0;
++			}
++
++			if (m_live && pcm && swr)
++			{
++				int64_t now = monotonicUs();
++				if (now - last_pace_us >= 1000000)
++				{
++					last_pace_us = now;
++					double buf_s = m_aq.spanSec(tb);
++					m_st_buf_ms = buf_s >= 0.0 ? (int)(buf_s * 1000.0) : -1;
++					/* Keep live buffer near 1.0..2.2 s via inaudible resampling
++					 * compensation so startup bursts and clock drift cannot fill
++					 * the packet queues or starve playback. */
++					int target_comp = 0;
++					if (buf_s > 3.5)
++						target_comp = -288; /* -0.6% (play slightly faster) */
++					else if (buf_s > 2.2)
++						target_comp = -144; /* -0.3% */
++					else if (buf_s >= 0.0 && buf_s < 0.8)
++						target_comp = 192; /* +0.4% (play slightly slower) */
++					else if (buf_s >= 0.0 && buf_s < 1.0)
++						target_comp = 96; /* +0.2% */
++					if (target_comp != 0)
++					{
++						if (swr_set_compensation(swr, target_comp, kAudioRate) >= 0)
++							cur_comp = target_comp;
++					}
++					else if (cur_comp != 0)
++					{
++						if (swr_set_compensation(swr, 0, 0) >= 0)
++							cur_comp = 0;
++					}
++					m_st_pace_ppm = (int)((int64_t)cur_comp * 1000000 / kAudioRate);
++				}
+ 			}
+ 
+ 			int out_max = swr_get_out_samples(swr, frame->nb_samples);
