@@ -33,7 +33,7 @@
 
 #define LOGICAL_W 1920.0
 #define LOGICAL_H 1080.0
-#define TILE_COUNT 3
+#define MAX_TILES 3
 #define MAX_INPUT_DEVS 16
 #define STATS_POLL_MS 3000
 #define TOAST_DURATION_MS 6000
@@ -722,6 +722,64 @@ static void cec_send_power_on(CecClient *c, uint8_t dest) {
     (void)ioctl(c->fd, CEC_TRANSMIT, &tx);
 }
 
+static void cec_claim_playback_addr(CecClient *c, bool force_reclaim) {
+    if (c->fd < 0) return;
+
+    struct cec_log_addrs la;
+    memset(&la, 0, sizeof(la));
+    if (ioctl(c->fd, CEC_ADAP_G_LOG_ADDRS, &la) != 0) {
+        return;
+    }
+
+    if (la.num_log_addrs > 0 && la.log_addr[0] != CEC_LOG_ADDR_INVALID) {
+        c->log_addr = la.log_addr[0];
+        return;
+    }
+
+    if (la.num_log_addrs > 0 && !force_reclaim) {
+        return;
+    }
+
+    if (la.num_log_addrs > 0) {
+        /* Clear previous failed/unregistered allocation before retrying */
+        struct cec_log_addrs clear_la;
+        memset(&clear_la, 0, sizeof(clear_la));
+        (void)ioctl(c->fd, CEC_ADAP_S_LOG_ADDRS, &clear_la);
+    }
+
+    memset(&la, 0, sizeof(la));
+    la.cec_version = CEC_OP_CEC_VERSION_1_4;
+    la.num_log_addrs = 1;
+    la.vendor_id = CEC_VENDOR_ID_NONE;
+    la.flags = CEC_LOG_ADDRS_FL_ALLOW_UNREG_FALLBACK | CEC_LOG_ADDRS_FL_ALLOW_RC_PASSTHRU;
+    const char *osd = "OpenWrt";
+    char dt_model[128] = { 0 };
+    FILE *fm = fopen("/proc/device-tree/model", "r");
+    if (fm) {
+        size_t mn = fread(dt_model, 1, sizeof(dt_model) - 1, fm);
+        dt_model[mn] = '\0';
+        fclose(fm);
+        if (strstr(dt_model, "WeTek")) osd = "WeTek Play";
+        else if (strstr(dt_model, "Raspberry Pi")) osd = "Raspberry Pi";
+    }
+    snprintf(la.osd_name, sizeof(la.osd_name), "%s", osd);
+    la.primary_device_type[0] = CEC_OP_PRIM_DEVTYPE_PLAYBACK;
+    la.log_addr_type[0] = CEC_LOG_ADDR_TYPE_PLAYBACK;
+    la.all_device_types[0] = CEC_OP_ALL_DEVTYPE_PLAYBACK;
+
+    if (ioctl(c->fd, CEC_ADAP_S_LOG_ADDRS, &la) < 0) {
+        if (errno != EBUSY) {
+            perror("CEC_ADAP_S_LOG_ADDRS");
+        }
+        return;
+    }
+
+    memset(&la, 0, sizeof(la));
+    if (ioctl(c->fd, CEC_ADAP_G_LOG_ADDRS, &la) == 0 && la.num_log_addrs > 0) {
+        c->log_addr = la.log_addr[0];
+    }
+}
+
 static void cec_init(CecClient *c) {
     memset(c, 0, sizeof(*c));
     c->fd = -1;
@@ -744,34 +802,14 @@ static void cec_init(CecClient *c) {
         }
     }
 
+    c->fd = fd;
+
     uint16_t pa = CEC_PHYS_ADDR_INVALID;
     if (ioctl(fd, CEC_ADAP_G_PHYS_ADDR, &pa) == 0) {
         c->phys_addr = pa;
     }
 
-    struct cec_log_addrs la;
-    memset(&la, 0, sizeof(la));
-    if (ioctl(fd, CEC_ADAP_G_LOG_ADDRS, &la) == 0 && la.num_log_addrs == 0) {
-        memset(&la, 0, sizeof(la));
-        la.cec_version = CEC_OP_CEC_VERSION_1_4;
-        la.num_log_addrs = 1;
-        la.vendor_id = CEC_VENDOR_ID_NONE;
-        la.flags = CEC_LOG_ADDRS_FL_ALLOW_UNREG_FALLBACK;
-        snprintf(la.osd_name, sizeof(la.osd_name), "WeTek Play");
-        la.primary_device_type[0] = CEC_OP_PRIM_DEVTYPE_PLAYBACK;
-        la.log_addr_type[0] = CEC_LOG_ADDR_TYPE_PLAYBACK;
-        la.all_device_types[0] = CEC_OP_ALL_DEVTYPE_PLAYBACK;
-        if (ioctl(fd, CEC_ADAP_S_LOG_ADDRS, &la) < 0) {
-            perror("CEC_ADAP_S_LOG_ADDRS");
-        } else {
-            (void)ioctl(fd, CEC_ADAP_G_LOG_ADDRS, &la);
-        }
-    }
-
-    if (la.num_log_addrs > 0) {
-        c->log_addr = la.log_addr[0];
-    }
-    c->fd = fd;
+    cec_claim_playback_addr(c, true);
 
     if (ioctl(fd, CEC_ADAP_G_PHYS_ADDR, &pa) == 0) {
         c->phys_addr = pa;
@@ -800,13 +838,21 @@ static void cec_drain_events(CecClient *c) {
     struct cec_event ev;
     while (ioctl(c->fd, CEC_DQEVENT, &ev) == 0) {
         if (ev.event == CEC_EVENT_STATE_CHANGE) {
+            uint8_t prev_log = c->log_addr;
             c->phys_addr = ev.state_change.phys_addr;
+            c->log_addr = CEC_LOG_ADDR_INVALID;
             struct cec_log_addrs la;
             memset(&la, 0, sizeof(la));
             if (ioctl(c->fd, CEC_ADAP_G_LOG_ADDRS, &la) == 0 && la.num_log_addrs > 0) {
                 c->log_addr = la.log_addr[0];
             }
-            if (c->phys_addr != CEC_PHYS_ADDR_INVALID) {
+            if (c->phys_addr != CEC_PHYS_ADDR_INVALID &&
+                c->log_addr != CEC_LOG_ADDR_INVALID) {
+                if (prev_log != c->log_addr) {
+                    fprintf(stderr, "hdmi-launcher: cec ready phys=%x.%x.%x.%x log=%u\n",
+                            (c->phys_addr >> 12) & 0xF, (c->phys_addr >> 8) & 0xF,
+                            (c->phys_addr >> 4) & 0xF, c->phys_addr & 0xF, c->log_addr);
+                }
                 cec_send_active_source(c);
             }
         }
@@ -1248,7 +1294,7 @@ static void draw_tile_icon(cairo_t *cr, int icon_type, double cx, double cy, Col
 }
 
 static void render_frame(DrmDisplay *d, const FontSet *fs, const SystemStats *st,
-                         const MenuTile *tiles, int selected, UiLang lang,
+                         const MenuTile *tiles, int tile_count, int selected, UiLang lang,
                          bool show_rrd_modal, int rrd_chart_idx, int rrd_span_idx,
                          cairo_surface_t *rrd_surf,
                          const char *rrd_err, const char *toast_msg) {
@@ -1455,11 +1501,11 @@ static void render_frame(DrmDisplay *d, const FontSet *fs, const SystemStats *st
         const double tile_w = 524.0;
         const double tile_h = 436.0;
         const double gap = 58.0;
-        const double total_w = TILE_COUNT * tile_w + (TILE_COUNT - 1) * gap;
+        const double total_w = tile_count * tile_w + (tile_count - 1) * gap;
         const double start_x = (LOGICAL_W - total_w) / 2.0;
         const double start_y = 312.0;
 
-        for (int i = 0; i < TILE_COUNT; i++) {
+        for (int i = 0; i < tile_count; i++) {
             double x = start_x + i * (tile_w + gap);
             bool active = (i == selected);
             double y = active ? (start_y - 10.0) : start_y;
@@ -1572,9 +1618,12 @@ static void render_frame(DrmDisplay *d, const FontSet *fs, const SystemStats *st
         cairo_set_line_width(cr, 2.0);
         cairo_stroke(cr);
 
-        draw_text_aligned(cr, fs, true, 26.0,
-                          pl ? "Pilot TV (CEC) / Klawiatura:   Lewo/Prawo \xE2\x80\x94 wyb\xC3\xB3r   |   OK \xE2\x80\x94 uruchom   |   G\xC3\xB3ra/D\xC3\xB3\xC5\x82 \xE2\x80\x94 EN/PL   |   1-3 \xE2\x80\x94 skr\xC3\xB3t"
-                             : "TV Remote (CEC) / Keyboard:   Left/Right \xE2\x80\x94 select   |   OK \xE2\x80\x94 launch   |   Up/Down \xE2\x80\x94 EN/PL   |   1-3 \xE2\x80\x94 shortcut",
+        char nav_help[256];
+        snprintf(nav_help, sizeof(nav_help),
+                 pl ? "Pilot TV (CEC) / Klawiatura:   Lewo/Prawo \xE2\x80\x94 wyb\xC3\xB3r   |   OK \xE2\x80\x94 uruchom   |   G\xC3\xB3ra/D\xC3\xB3\xC5\x82 \xE2\x80\x94 EN/PL   |   1-%d \xE2\x80\x94 skr\xC3\xB3t"
+                    : "TV Remote (CEC) / Keyboard:   Left/Right \xE2\x80\x94 select   |   OK \xE2\x80\x94 launch   |   Up/Down \xE2\x80\x94 EN/PL   |   1-%d \xE2\x80\x94 shortcut",
+                 tile_count);
+        draw_text_aligned(cr, fs, true, 26.0, nav_help,
                           LOGICAL_W / 2.0, 989.0, c_white, 1);
     }
 
@@ -1582,7 +1631,7 @@ static void render_frame(DrmDisplay *d, const FontSet *fs, const SystemStats *st
     (void)drm_display_present(d, back);
 }
 
-static void apply_action(int act, const MenuTile *tiles, const char *state_file,
+static void apply_action(int act, const MenuTile *tiles, int tile_count, const char *state_file,
                          int *selected, UiLang *lang, bool *show_rrd_modal,
                          int *rrd_chart_idx, int *rrd_span_idx,
                          cairo_surface_t **rrd_surf, char *rrd_err, size_t rrd_err_len,
@@ -1642,11 +1691,11 @@ static void apply_action(int act, const MenuTile *tiles, const char *state_file,
 
     switch (act) {
     case ACT_LEFT:
-        *selected = (*selected - 1 + TILE_COUNT) % TILE_COUNT;
+        *selected = (*selected - 1 + tile_count) % tile_count;
         *dirty = true;
         break;
     case ACT_RIGHT:
-        *selected = (*selected + 1) % TILE_COUNT;
+        *selected = (*selected + 1) % tile_count;
         *dirty = true;
         break;
     case ACT_UP:
@@ -1656,16 +1705,13 @@ static void apply_action(int act, const MenuTile *tiles, const char *state_file,
         *dirty = true;
         break;
     case ACT_TILE_1:
-        *selected = 0;
-        *dirty = true;
+        if (0 < tile_count) { *selected = 0; *dirty = true; }
         break;
     case ACT_TILE_2:
-        *selected = 1;
-        *dirty = true;
+        if (1 < tile_count) { *selected = 1; *dirty = true; }
         break;
     case ACT_TILE_3:
-        *selected = 2;
-        *dirty = true;
+        if (2 < tile_count) { *selected = 2; *dirty = true; }
         break;
     case ACT_OK:
         if (strcmp(tiles[*selected].action, "rrd") == 0) {
@@ -1721,8 +1767,10 @@ int main(int argc, char *argv[]) {
     CecClient cec;
     cec_init(&cec);
 
-    MenuTile tiles[TILE_COUNT] = {
-        {
+    MenuTile tiles[MAX_TILES];
+    int tile_count = 0;
+    if (access("/usr/bin/kodi", X_OK) == 0) {
+        tiles[tile_count++] = (MenuTile){
             "KODI",
             "KODI",
             "Media Center (GBM / Lima / VD1)",
@@ -1730,25 +1778,25 @@ int main(int argc, char *argv[]) {
             "kodi",
             { 0.125, 0.612, 0.933 },
             0
-        },
-        {
-            "ENIGMA2",
-            "ENIGMA2",
-            "OpenPLi 9 TV (DRM / VD1)",
-            "OpenPLi 9 TV (DRM / VD1)",
-            "enigma2",
-            { 0.902, 0.494, 0.133 },
-            1
-        },
-        {
-            "STATS",
-            "STATYSTYKI",
-            "Net / Temp / CPU / MHz / RAM / Load",
-            "Sie\xC4\x87 / Temp / CPU / MHz / RAM / Load",
-            "rrd",
-            { 0.180, 0.800, 0.443 },
-            2
-        }
+        };
+    }
+    tiles[tile_count++] = (MenuTile){
+        "ENIGMA2",
+        "ENIGMA2",
+        "OpenPLi 9 TV (DRM / V4L2)",
+        "OpenPLi 9 TV (DRM / V4L2)",
+        "enigma2",
+        { 0.902, 0.494, 0.133 },
+        1
+    };
+    tiles[tile_count++] = (MenuTile){
+        "STATS",
+        "STATYSTYKI",
+        "Net / Temp / CPU / MHz / RAM / Load",
+        "Sie\xC4\x87 / Temp / CPU / MHz / RAM / Load",
+        "rrd",
+        { 0.180, 0.800, 0.443 },
+        2
     };
 
     SystemStats stats;
@@ -1785,12 +1833,17 @@ int main(int argc, char *argv[]) {
         if (now - last_poll >= STATS_POLL_MS) {
             update_system_stats(&stats);
             input_scan(&inputs);
+            if (cec.fd >= 0 &&
+                cec.phys_addr != CEC_PHYS_ADDR_INVALID &&
+                cec.log_addr == CEC_LOG_ADDR_INVALID) {
+                cec_claim_playback_addr(&cec, true);
+            }
             last_poll = now;
             dirty = true;
         }
 
         if (dirty) {
-            render_frame(&disp, &fonts, &stats, tiles, selected, lang,
+            render_frame(&disp, &fonts, &stats, tiles, tile_count, selected, lang,
                          show_rrd_modal, rrd_chart_idx, rrd_span_idx,
                          rrd_surf, rrd_err, toast_msg);
             dirty = false;
@@ -1832,7 +1885,7 @@ int main(int argc, char *argv[]) {
             }
             if (pfds[cec_poll_idx].revents & POLLIN) {
                 int act = cec_read_action(&cec);
-                apply_action(act, tiles, state_file, &selected, &lang, &show_rrd_modal,
+                apply_action(act, tiles, tile_count, state_file, &selected, &lang, &show_rrd_modal,
                              &rrd_chart_idx, &rrd_span_idx,
                              &rrd_surf, rrd_err, sizeof(rrd_err), &dirty);
             }
@@ -1853,7 +1906,7 @@ int main(int argc, char *argv[]) {
                     continue;
                 }
                 int act = evdev_map_key(ev.code);
-                apply_action(act, tiles, state_file, &selected, &lang, &show_rrd_modal,
+                apply_action(act, tiles, tile_count, state_file, &selected, &lang, &show_rrd_modal,
                              &rrd_chart_idx, &rrd_span_idx,
                              &rrd_surf, rrd_err, sizeof(rrd_err), &dirty);
                 if (!g_running) break;

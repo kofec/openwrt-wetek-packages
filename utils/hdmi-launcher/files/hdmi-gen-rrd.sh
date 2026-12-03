@@ -85,6 +85,7 @@ case "$CHART" in
         RRD_FILE=""
         for cand in \
             "$RRD_BASE/thermal-thermal_zone0/temperature.rrd" \
+            "$RRD_BASE/sensors-cpu_thermal-virtual-0/temperature-temp1.rrd" \
             "$RRD_BASE/sensors-soc_thermal-virtual-0/temperature-temp1.rrd" \
             "$RRD_BASE/sensors-iio_hwmon-isa-0000/temperature-temp1.rrd"; do
             if [ -f "$cand" ]; then
