@@ -1,0 +1,18 @@
+--- a/data/keymap.xml
++++ b/data/keymap.xml
+@@ -315,7 +315,6 @@
+ 		<key id="KEY_LEFT" mapto="keyLeft" flags="mr" />
+ 		<key id="KEY_RIGHT" mapto="keyRight" flags="mr" />
+ 		<key id="KEY_UP" mapto="keyUp" flags="mr" />
+-		<key id="KEY_DOWN" mapto="keyDown" flags="mr" />
+ 		<key id="KEY_PREVIOUS" mapto="historyBack" flags="mr" />
+ 		<key id="KEY_NEXT" mapto="historyNext" flags="mr" />
+ 		<key id="KEY_CHANNELUP" mapto="keyChannelUp" flags="m" />
+@@ -373,6 +372,7 @@
+ 	<map context="InfobarMenuActions">
+ 		<key id="KEY_MENU" mapto="mainMenu" flags="mr" />
+ 		<key id="KEY_SPACE" mapto="mainMenu" flags="mr" />
++		<key id="KEY_DOWN" mapto="mainMenu" flags="m" />
+ 	</map>
+ 
+ 	<map context="MenuActions">
