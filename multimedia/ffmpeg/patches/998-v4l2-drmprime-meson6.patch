@@ -70,7 +70,7 @@
          }
  
          av_buffer_unref(&avbuf->context_ref);
-@@ -296,6 +313,119 @@
+@@ -296,6 +313,133 @@
      return 0;
  }
  
@@ -159,6 +159,20 @@
 +        desc->layers[0].planes[1].object_index = 0;
 +        desc->layers[0].planes[1].offset = avbuf->plane_info[0].bytesperline * height;
 +        desc->layers[0].planes[1].pitch = avbuf->plane_info[0].bytesperline;
++    } else if (drm_fmt == DRM_FORMAT_YUV420 || drm_fmt == DRM_FORMAT_YVU420) {
++        int height = V4L2_TYPE_IS_MULTIPLANAR(ctx->type) ?
++            ctx->format.fmt.pix_mp.height : ctx->format.fmt.pix.height;
++        int stride = avbuf->plane_info[0].bytesperline;
++        desc->layers[0].nb_planes = 3;
++        desc->layers[0].planes[0].object_index = 0;
++        desc->layers[0].planes[0].offset = 0;
++        desc->layers[0].planes[0].pitch = stride;
++        desc->layers[0].planes[1].object_index = 0;
++        desc->layers[0].planes[1].offset = stride * height;
++        desc->layers[0].planes[1].pitch = stride / 2;
++        desc->layers[0].planes[2].object_index = 0;
++        desc->layers[0].planes[2].offset = stride * height + (stride / 2) * (height / 2);
++        desc->layers[0].planes[2].pitch = stride / 2;
 +    } else {
 +        desc->layers[0].nb_planes = 1;
 +        desc->layers[0].planes[0].object_index = 0;
