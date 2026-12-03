@@ -5,7 +5,9 @@
 export LC_ALL="${LC_ALL:-C.UTF-8}"
 export LANG="${LANG:-C.UTF-8}"
 export PYTHONPATH="/usr/lib/enigma2/python"
-export ENIGMA_DRM_CARD="${ENIGMA_DRM_CARD:-/dev/dri/card1}"
+# Leave ENIGMA_DRM_CARD unset by default so fbClass auto-detects:
+# Meson6 (WeTek) picks /dev/dri/card1 ("meson"), RPi picks /dev/dri/card0 ("vc4").
+[ -n "${ENIGMA_DRM_CARD:-}" ] && export ENIGMA_DRM_CARD
 export ENIGMA_DEBUG_LVL="${ENIGMA_DEBUG_LVL:-3}"
 # log na karcie (np. ENIGMA_LOG=/root/enigma2.log) przezywa restart boxa
 LOG="${ENIGMA_LOG:-/tmp/enigma2.log}"
