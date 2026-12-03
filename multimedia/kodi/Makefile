@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
 PKG_NAME:=kodi
 PKG_VERSION:=21.3
 PKG_SOURCE:=kodi-$(PKG_VERSION)-Omega.tar.zst
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 
 PKG_SOURCE_PROTO:=git
 PKG_SOURCE_URL:=https://github.com/xbmc/xbmc.git

@@ -4,6 +4,13 @@ START=99
 STOP=10
 USE_PROCD=1
 
+# At boot hdmi-launcher owns the screen and starts Kodi itself; starting it
+# here as well gave two kodi-gbm processes. "/etc/init.d/kodi start" still works.
+boot() {
+    [ -x /etc/init.d/hdmi-ui ] && /etc/init.d/hdmi-ui enabled && return 0
+    start "$@"
+}
+
 # /usr/bin/kodi (the wrapper writing the crash log) instead of
 # kodi-standalone: that one has its own restart loop on top of procd
 start_service() {
