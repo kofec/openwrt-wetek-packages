@@ -722,26 +722,65 @@ static void cec_send_power_on(CecClient *c, uint8_t dest) {
     (void)ioctl(c->fd, CEC_TRANSMIT, &tx);
 }
 
+static const char *cec_launcher_osd_name(void) {
+    static const char *osd = NULL;
+    if (osd) return osd;
+    osd = "OpenWrt";
+    char dt_model[128] = { 0 };
+    FILE *fm = fopen("/proc/device-tree/model", "r");
+    if (fm) {
+        size_t mn = fread(dt_model, 1, sizeof(dt_model) - 1, fm);
+        dt_model[mn] = '\0';
+        fclose(fm);
+        if (strstr(dt_model, "WeTek")) osd = "WeTek Play";
+        else if (strstr(dt_model, "Raspberry Pi")) osd = "Raspberry Pi";
+    }
+    return osd;
+}
+
+/* Tell the TV our OSD name directly so it refreshes the label it cached
+ * while Enigma2/Kodi owned the adapter. */
+static void cec_send_osd_name(CecClient *c) {
+    if (c->fd < 0 || c->log_addr >= 0x0F) return;
+    const char *osd = cec_launcher_osd_name();
+    struct cec_msg tx;
+    memset(&tx, 0, sizeof(tx));
+    tx.msg[0] = (uint8_t)((c->log_addr << 4) | CEC_LOG_ADDR_TV);
+    tx.msg[1] = CEC_MSG_SET_OSD_NAME;
+    size_t n = strlen(osd);
+    if (n > 14) n = 14;
+    memcpy(&tx.msg[2], osd, n);
+    tx.len = (uint32_t)(2 + n);
+    (void)ioctl(c->fd, CEC_TRANSMIT, &tx);
+}
+
 static void cec_claim_playback_addr(CecClient *c, bool force_reclaim) {
     if (c->fd < 0) return;
 
+    const char *osd = cec_launcher_osd_name();
     struct cec_log_addrs la;
     memset(&la, 0, sizeof(la));
     if (ioctl(c->fd, CEC_ADAP_G_LOG_ADDRS, &la) != 0) {
         return;
     }
 
-    if (la.num_log_addrs > 0 && la.log_addr[0] != CEC_LOG_ADDR_INVALID) {
+    /* /dev/cec0 keeps the LA and osd_name left by Enigma2/Kodi after they exit:
+     * reuse the allocation only when it is really ours (PLAYBACK + our name). */
+    bool ours = la.num_log_addrs > 0 &&
+                la.primary_device_type[0] == CEC_OP_PRIM_DEVTYPE_PLAYBACK &&
+                strncmp(la.osd_name, osd, sizeof(la.osd_name)) == 0;
+
+    if (ours && la.log_addr[0] != CEC_LOG_ADDR_INVALID) {
         c->log_addr = la.log_addr[0];
         return;
     }
 
-    if (la.num_log_addrs > 0 && !force_reclaim) {
+    if (la.num_log_addrs > 0 && ours && !force_reclaim) {
         return;
     }
 
     if (la.num_log_addrs > 0) {
-        /* Clear previous failed/unregistered allocation before retrying */
+        /* Clear foreign or failed/unregistered allocation before retrying */
         struct cec_log_addrs clear_la;
         memset(&clear_la, 0, sizeof(clear_la));
         (void)ioctl(c->fd, CEC_ADAP_S_LOG_ADDRS, &clear_la);
@@ -752,16 +791,6 @@ static void cec_claim_playback_addr(CecClient *c, bool force_reclaim) {
     la.num_log_addrs = 1;
     la.vendor_id = CEC_VENDOR_ID_NONE;
     la.flags = CEC_LOG_ADDRS_FL_ALLOW_UNREG_FALLBACK | CEC_LOG_ADDRS_FL_ALLOW_RC_PASSTHRU;
-    const char *osd = "OpenWrt";
-    char dt_model[128] = { 0 };
-    FILE *fm = fopen("/proc/device-tree/model", "r");
-    if (fm) {
-        size_t mn = fread(dt_model, 1, sizeof(dt_model) - 1, fm);
-        dt_model[mn] = '\0';
-        fclose(fm);
-        if (strstr(dt_model, "WeTek")) osd = "WeTek Play";
-        else if (strstr(dt_model, "Raspberry Pi")) osd = "Raspberry Pi";
-    }
     snprintf(la.osd_name, sizeof(la.osd_name), "%s", osd);
     la.primary_device_type[0] = CEC_OP_PRIM_DEVTYPE_PLAYBACK;
     la.log_addr_type[0] = CEC_LOG_ADDR_TYPE_PLAYBACK;
@@ -827,6 +856,7 @@ static void cec_init(CecClient *c) {
 
     /* Sony BRAVIA requires Active Source announcement before forwarding remote keys */
     cec_send_active_source(c);
+    cec_send_osd_name(c);
 
     fprintf(stderr, "hdmi-launcher: cec /dev/cec0 phys=%x.%x.%x.%x log=%u\n",
             (c->phys_addr >> 12) & 0xF, (c->phys_addr >> 8) & 0xF,
@@ -852,6 +882,7 @@ static void cec_drain_events(CecClient *c) {
                     fprintf(stderr, "hdmi-launcher: cec ready phys=%x.%x.%x.%x log=%u\n",
                             (c->phys_addr >> 12) & 0xF, (c->phys_addr >> 8) & 0xF,
                             (c->phys_addr >> 4) & 0xF, c->phys_addr & 0xF, c->log_addr);
+                    cec_send_osd_name(c);
                 }
                 cec_send_active_source(c);
             }
