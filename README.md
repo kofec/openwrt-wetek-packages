@@ -2,7 +2,7 @@
 
 Additional OpenWrt 25.12 package feed for **WeTek Play 1 (Amlogic AML8726-MX / Meson6)** with hardware-accelerated video decoding (`meson_vdec` V4L2 M2M → DRM PRIME → VD1 zero-copy overlay), **Kodi 21.3-Omega**, **OpenPLi Enigma2**, and **HDMI Launcher**.
 
-Designed to be used together with the [`kofec/openwrt`](https://github.com/kofec/openwrt/tree/wetek-play-25.12) (`wetek-play-25.12` branch).
+Designed to be used together with the [`kofec/openwrt`](https://github.com/kofec/openwrt/tree/openwrt-25.12-wetek-play) (`openwrt-25.12-wetek-play` branch).
 
 ## Included Packages
 
