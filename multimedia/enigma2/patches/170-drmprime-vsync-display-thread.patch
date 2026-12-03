@@ -1,0 +1,392 @@
+servicedrmprime: decouple VSync display thread from V4L2 decode
+
+Move DRM plane presentation and PTS pacing out of videoThread() into a
+dedicated displayThread() fed by a bounded 3-frame eDrmFrameQueue, so
+avcodec_send_packet()/avcodec_receive_frame() never stalls waiting for
+VBlank/PTS and drmWaitVBlank() paces frames cleanly to the CRTC refresh.
+
+For 25 fps interlaced (VD1 bob deinterlace) and 25p streams at 50 Hz,
+drmModeSetPlane() latches field 1 on the next VBlank (N); waiting until
+cur_seq >= last_vbl + 1 outside fbClass::drmLock() gives field 2 its
+full 20 ms slot on VBlank N+1 and latches the next frame on VBlank N+2.
+A/V sync compares PTS against (clock + 20 ms latch offset) with +/-25 ms
+deadband and falls back to timer waitForPts() if CRTC VBlank is offline.
+
+--- a/lib/service/servicedrmprime.h
++++ b/lib/service/servicedrmprime.h
+@@ -84,6 +84,30 @@ private:
+ 	bool m_abort = false;
+ };
+ 
++struct eDrmDecodedFrame
++{
++	AVFrame *frame = nullptr;
++	double pts = 0.0;
++};
++
++class eDrmFrameQueue
++{
++public:
++	explicit eDrmFrameQueue(size_t max): m_max(max) {}
++	~eDrmFrameQueue() { flush(); }
++	bool push(AVFrame *frame, double pts); /* takes ownership, blocks when full */
++	bool pop(eDrmDecodedFrame &out); /* blocks, false when aborted */
++	size_t size();
++	void abort();
++	void flush();
++private:
++	std::mutex m_mutex;
++	std::condition_variable m_cond;
++	std::deque<eDrmDecodedFrame> m_queue;
++	size_t m_max;
++	bool m_abort = false;
++};
++
+ class eServiceDrmPrime: public iPlayableService, public iServiceInformation,
+ 	public iAudioTrackSelection, public sigc::trackable
+ {
+@@ -140,13 +164,15 @@ private:
+ 
+ 	void demuxThread();
+ 	void videoThread();
++	void displayThread();
+ 	void audioThread();
+ 	void threadStarted();
+ 	void threadDone(const char *name);
+ 
+ 	bool openInput();
+-	int receiveAndShow(AVCodecContext *ctx, AVFrame *frame);
++	int receiveAndQueue(AVCodecContext *ctx, AVFrame *frame);
+ 	bool waitForPts(double pts);
++	bool waitForPtsVsync(double pts, bool interlaced, uint32_t &last_vbl, bool &have_vbl);
+ 	void showFrame(AVFrame *frame);
+ 	void releaseShown(ShownFrame &s);
+ 	void hideVideo();
+@@ -200,6 +226,7 @@ private:
+ 
+ 	eDrmPacketQueue m_vq;
+ 	eDrmPacketQueue m_aq;
++	eDrmFrameQueue m_dq;
+ 
+ 	/* clock: m_clock_pts was being played at m_clock_us (monotonic) */
+ 	std::mutex m_clock_mutex;
+--- a/lib/service/servicedrmprime.cpp
++++ b/lib/service/servicedrmprime.cpp
+@@ -157,6 +157,59 @@ void eDrmPacketQueue::flush()
+ 	m_cond.notify_all();
+ }
+ 
++// eDrmFrameQueue
++
++bool eDrmFrameQueue::push(AVFrame *frame, double pts)
++{
++	std::unique_lock<std::mutex> lock(m_mutex);
++	m_cond.wait(lock, [this] { return m_abort || m_queue.size() < m_max; });
++	if (m_abort)
++	{
++		av_frame_free(&frame);
++		return false;
++	}
++	m_queue.push_back({ frame, pts });
++	m_cond.notify_all();
++	return true;
++}
++
++bool eDrmFrameQueue::pop(eDrmDecodedFrame &out)
++{
++	std::unique_lock<std::mutex> lock(m_mutex);
++	m_cond.wait(lock, [this] { return m_abort || !m_queue.empty(); });
++	if (m_abort)
++		return false;
++	out = m_queue.front();
++	m_queue.pop_front();
++	m_cond.notify_all();
++	return true;
++}
++
++size_t eDrmFrameQueue::size()
++{
++	std::lock_guard<std::mutex> lock(m_mutex);
++	return m_queue.size();
++}
++
++void eDrmFrameQueue::abort()
++{
++	std::lock_guard<std::mutex> lock(m_mutex);
++	m_abort = true;
++	m_cond.notify_all();
++}
++
++void eDrmFrameQueue::flush()
++{
++	std::lock_guard<std::mutex> lock(m_mutex);
++	while (!m_queue.empty())
++	{
++		AVFrame *f = m_queue.front().frame;
++		m_queue.pop_front();
++		av_frame_free(&f);
++	}
++	m_cond.notify_all();
++}
++
+ // eServiceFactoryDrmPrime
+ 
+ eServiceFactoryDrmPrime::eServiceFactoryDrmPrime()
+@@ -289,7 +342,7 @@ eServiceDrmPrime::eServiceDrmPrime(const eServiceReference &ref, const std::stri
+ 	m_ref(ref), m_url(url), m_pump(eApp, 1), m_state(stIdle), m_stop(false),
+ 	m_threads_running(0),
+ 	m_fmt(nullptr), m_live(false), m_video_stream(-1), m_vpar(nullptr), m_vtb(0), m_vrate(0),
+-	m_audio_index(-1), m_vq(600), m_aq(800),
++	m_audio_index(-1), m_vq(600), m_aq(800), m_dq(3),
+ 	m_clock_valid(false), m_clock_from_audio(false), m_clock_pts(0), m_clock_us(0),
+ 	m_video_ready(false), m_first_video_pts(NAN),
+ 	m_width(-1), m_height(-1), m_aspect(-1), m_framerate(-1), m_progressive(-1)
+@@ -340,6 +393,7 @@ RESULT eServiceDrmPrime::stop()
+ 	m_stop = true;
+ 	m_vq.abort();
+ 	m_aq.abort();
++	m_dq.abort();
+ 	bool done;
+ 	{
+ 		std::unique_lock<std::mutex> lock(m_done_mutex);
+@@ -772,6 +826,8 @@ void eServiceDrmPrime::videoThread()
+ 	}
+ 	eDebug("[eServiceDrmPrime] video decoder %s", name);
+ 
++	std::thread disp_thread([this] { displayThread(); });
++
+ 	AVFrame *frame = av_frame_alloc();
+ 	while (!m_stop)
+ 	{
+@@ -783,7 +839,7 @@ void eServiceDrmPrime::videoThread()
+ 			ret = avcodec_send_packet(ctx, pkt);
+ 			if (ret != AVERROR(EAGAIN))
+ 				break;
+-			int r = receiveAndShow(ctx, frame);
++			int r = receiveAndQueue(ctx, frame);
+ 			if (r == AVERROR(EAGAIN))
+ 				usleep(2000);
+ 			else if (r < 0 || tries > 500)
+@@ -792,18 +848,19 @@ void eServiceDrmPrime::videoThread()
+ 		av_packet_free(&pkt);
+ 		if (ret < 0 && ret != AVERROR(EAGAIN))
+ 			eDebug("[eServiceDrmPrime] send_packet: %d", ret);
+-		while (!m_stop && receiveAndShow(ctx, frame) == 0)
++		while (!m_stop && receiveAndQueue(ctx, frame) == 0)
+ 			;
+ 	}
+-	eDebug("[eServiceDrmPrime] video: hiding plane");
+-	hideVideo();
++	m_dq.abort();
++	if (disp_thread.joinable())
++		disp_thread.join();
+ 	av_frame_free(&frame);
+ 	eDebug("[eServiceDrmPrime] video: closing decoder");
+ 	avcodec_free_context(&ctx);
+ 	eDebug("[eServiceDrmPrime] video: decoder closed");
+ }
+ 
+-int eServiceDrmPrime::receiveAndShow(AVCodecContext *ctx, AVFrame *frame)
++int eServiceDrmPrime::receiveAndQueue(AVCodecContext *ctx, AVFrame *frame)
+ {
+ 	int ret = avcodec_receive_frame(ctx, frame);
+ 	if (ret < 0)
+@@ -828,16 +885,173 @@ int eServiceDrmPrime::receiveAndShow(AVCodecContext *ctx, AVFrame *frame)
+ 		av_frame_unref(frame);
+ 		return 0;
+ 	}
+-	int64_t wait0 = monotonicUs();
+-	bool show = waitForPts(pts);
+-	atomicMax(m_st_wait_max_us, monotonicUs() - wait0);
+-	if (show)
+-		showFrame(frame);
+-	av_frame_unref(frame);
+-	logStats();
++	AVFrame *queued = av_frame_alloc();
++	if (!queued)
++	{
++		av_frame_unref(frame);
++		return 0;
++	}
++	av_frame_move_ref(queued, frame);
++	if (!m_dq.push(queued, pts))
++		return -1;
+ 	return 0;
+ }
+ 
++static bool drmGetVBlankSeq(int fd, uint32_t &seq)
++{
++	if (fd < 0)
++		return false;
++	drmVBlank vbl = {};
++	vbl.request.type = DRM_VBLANK_RELATIVE;
++	vbl.request.sequence = 0;
++	if (drmWaitVBlank(fd, &vbl) != 0)
++		return false;
++	seq = vbl.reply.sequence;
++	return true;
++}
++
++static bool drmWaitNextVBlank(int fd, uint32_t &seq)
++{
++	if (fd < 0)
++		return false;
++	drmVBlank vbl = {};
++	vbl.request.type = DRM_VBLANK_RELATIVE;
++	vbl.request.sequence = 1;
++	if (drmWaitVBlank(fd, &vbl) != 0)
++		return false;
++	seq = vbl.reply.sequence;
++	return true;
++}
++
++bool eServiceDrmPrime::waitForPtsVsync(double pts, bool interlaced, uint32_t &last_vbl, bool &have_vbl)
++{
++	if (std::isnan(pts))
++	{
++		have_vbl = false;
++		return true;
++	}
++	int64_t audio_deadline = monotonicUs() + 2000000;
++	double clock = 0;
++	while (!getClock(clock))
++	{
++		if (m_stop)
++			return false;
++		if (m_audio_index >= 0 && monotonicUs() < audio_deadline)
++		{
++			usleep(5000);
++			continue;
++		}
++		std::lock_guard<std::mutex> lock(m_clock_mutex);
++		if (!m_clock_valid)
++		{
++			m_clock_pts = pts;
++			m_clock_us = monotonicUs();
++			m_clock_valid = true;
++			m_clock_from_audio = false;
++		}
++		have_vbl = false;
++		return true;
++	}
++
++	/* drmModeSetPlane() latches on the next vblank (~20 ms at 50 Hz) */
++	const double latch_offset = 0.020;
++	double diff = pts - (clock + latch_offset);
++	if (diff > 3.0 || diff < -3.0)
++	{
++		m_st_disc++;
++		if (!m_clock_from_audio)
++			setClock(pts);
++		have_vbl = false;
++		return true;
++	}
++	if (diff < -0.25)
++	{
++		m_st_late++;
++		atomicMax(m_st_late_max_us, (int64_t)(-diff * 1000000));
++		return false;
++	}
++
++	int fd = fbClass::getDrmFd();
++	uint32_t cur_seq = 0;
++	if (!drmGetVBlankSeq(fd, cur_seq))
++	{
++		/* TV/CRTC off or vblank unavailable: fall back to timer pacing */
++		have_vbl = false;
++		return waitForPts(pts);
++	}
++
++	/*
++	 * On 50 Hz progressive output, 25 fps interlaced (bob) and 25p frames
++	 * take 2 vblanks (40 ms). drmModeSetPlane() already consumes 1 vblank
++	 * to latch field 1, so waiting until cur_seq >= last_vbl + 1 lets
++	 * meson_crtc_irq() display field 2 on last_vbl + 1 and latches the new
++	 * frame cleanly on last_vbl + 2.
++	 */
++	int cadence = (interlaced || m_vrate <= 35.0) ? 2 : 1;
++	uint32_t target_pre_vbl = have_vbl ? (last_vbl + (uint32_t)(cadence - 1)) : cur_seq;
++	if (have_vbl && cadence > 1 && diff < -0.025)
++		target_pre_vbl = last_vbl; /* smooth 20 ms catch-up */
++
++	for (;;)
++	{
++		if (m_stop)
++			return false;
++		if (getClock(clock))
++		{
++			diff = pts - (clock + latch_offset);
++			if (diff > 3.0 || diff < -3.0)
++			{
++				m_st_disc++;
++				if (!m_clock_from_audio)
++					setClock(pts);
++				have_vbl = false;
++				return true;
++			}
++			if (diff < -0.25)
++			{
++				m_st_late++;
++				atomicMax(m_st_late_max_us, (int64_t)(-diff * 1000000));
++				return false;
++			}
++		}
++		bool need_cadence = have_vbl && (int32_t)(cur_seq - target_pre_vbl) < 0;
++		bool too_early = diff > (cadence > 1 ? 0.025 : 0.015);
++		if (!need_cadence && !too_early)
++			return true;
++		if (!drmWaitNextVBlank(fd, cur_seq))
++		{
++			have_vbl = false;
++			return waitForPts(pts);
++		}
++	}
++}
++
++void eServiceDrmPrime::displayThread()
++{
++	eDebug("[eServiceDrmPrime] display thread started");
++	uint32_t last_vbl = 0;
++	bool have_vbl = false;
++	eDrmDecodedFrame item;
++	while (!m_stop && m_dq.pop(item))
++	{
++		bool interlaced = (item.frame->flags & AV_FRAME_FLAG_INTERLACED) != 0;
++		int64_t wait0 = monotonicUs();
++		bool show = waitForPtsVsync(item.pts, interlaced, last_vbl, have_vbl);
++		atomicMax(m_st_wait_max_us, monotonicUs() - wait0);
++		if (show)
++		{
++			showFrame(item.frame);
++			have_vbl = drmGetVBlankSeq(fbClass::getDrmFd(), last_vbl);
++		}
++		av_frame_free(&item.frame);
++		logStats();
++	}
++	eDebug("[eServiceDrmPrime] display: hiding plane");
++	hideVideo();
++	m_dq.flush();
++	eDebug("[eServiceDrmPrime] display thread done");
++}
++
+ bool eServiceDrmPrime::waitForPts(double pts)
+ {
+ 	if (std::isnan(pts))
+@@ -900,7 +1114,7 @@ void eServiceDrmPrime::logStats()
+ 	double secs = (now - m_st_last_log_us) / 1000000.0;
+ 	m_st_last_log_us = now;
+ 	eDebug("[eServiceDrmPrime] stats %.1fs: shown %d recv %d late %d/%lldms disc %d | "
+-		"gap show %lld recv %lld read %lld wait %lld ms | read %lld KiB vq %zu aq %zu qdrop %d | "
++		"gap show %lld recv %lld read %lld wait %lld ms | read %lld KiB vq %zu aq %zu dq %zu qdrop %d | "
+ 		"alsa w %d rec %d fail %d blk %lld ms delay %d ms jump %lld ms | buf %d ms pace %d ppm",
+ 		secs, m_st_shown.exchange(0), m_st_frames.exchange(0), m_st_late.exchange(0),
+ 		(long long)(m_st_late_max_us.exchange(0) / 1000), m_st_disc.exchange(0),
+@@ -908,7 +1122,7 @@ void eServiceDrmPrime::logStats()
+ 		(long long)(m_st_recv_gap_max_us.exchange(0) / 1000),
+ 		(long long)(m_st_read_gap_max_us.exchange(0) / 1000),
+ 		(long long)(m_st_wait_max_us.exchange(0) / 1000),
+-		(long long)(m_st_read_bytes.exchange(0) / 1024), m_vq.size(), m_aq.size(), m_st_qdrop.exchange(0),
++		(long long)(m_st_read_bytes.exchange(0) / 1024), m_vq.size(), m_aq.size(), m_dq.size(), m_st_qdrop.exchange(0),
+ 		m_st_alsa_writes.exchange(0), m_st_alsa_recover.exchange(0), m_st_alsa_fail.exchange(0),
+ 		(long long)(m_st_alsa_block_max_us.exchange(0) / 1000), m_st_alsa_delay_ms.load(),
+ 		(long long)(m_st_clock_jump_max_us.exchange(0) / 1000),
