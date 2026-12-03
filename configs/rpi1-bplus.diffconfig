@@ -1,0 +1,106 @@
+CONFIG_TARGET_bcm27xx=y
+CONFIG_TARGET_bcm27xx_bcm2708=y
+CONFIG_TARGET_bcm27xx_bcm2708_DEVICE_rpi=y
+CONFIG_TARGET_KERNEL_PARTSIZE=64
+# CONFIG_TARGET_ROOTFS_EXT4FS is not set
+CONFIG_TARGET_ROOTFS_PARTSIZE=1536
+
+# Hardware: VC4 DRM/KMS + HDMI audio/CEC + BCM2835 V4L2 M2M codec + input
+CONFIG_BUILD_PATENTED=y
+# CONFIG_MESA_USE_LLVM is not set
+CONFIG_PACKAGE_libmesa-broadcom=y
+CONFIG_PACKAGE_kmod-drm-vc4=y
+CONFIG_PACKAGE_kmod-video-core=y
+CONFIG_PACKAGE_kmod-camera-bcm2835=y
+CONFIG_PACKAGE_kmod-codec-bcm2835=y
+CONFIG_PACKAGE_kmod-hwmon-core=y
+CONFIG_PACKAGE_kmod-hwmon-raspberrypi=y
+CONFIG_PACKAGE_kmod-input-core=y
+CONFIG_PACKAGE_kmod-input-evdev=y
+CONFIG_PACKAGE_kmod-hid=y
+CONFIG_PACKAGE_kmod-usb-hid=y
+
+# Swap in RAM (512 MB board)
+CONFIG_PACKAGE_zram-swap=y
+CONFIG_PACKAGE_kmod-zram=y
+
+# OpenSSL stack (replacing mbedtls)
+# CONFIG_PACKAGE_apk-mbedtls is not set
+CONFIG_PACKAGE_apk-openssl=y
+# CONFIG_PACKAGE_libmbedtls is not set
+# CONFIG_PACKAGE_libustream-mbedtls is not set
+CONFIG_PACKAGE_libustream-openssl=y
+# CONFIG_PACKAGE_wpad-basic-mbedtls is not set
+CONFIG_PACKAGE_wpad-openssl=y
+CONFIG_LIBCURL_OPENSSL=y
+CONFIG_PACKAGE_libopenssl-legacy=y
+CONFIG_PACKAGE_ca-certificates=y
+
+# SSH & SFTP
+CONFIG_DROPBEAR_ECDSA=y
+CONFIG_PACKAGE_openssh-client=y
+CONFIG_PACKAGE_openssh-sftp-server=y
+
+# Media stack: FFmpeg (V4L2 DRMPRIME), OpenPLi Enigma2 + OpenWebif + WeTekCEC, HDMI Launcher (no Kodi)
+CONFIG_PACKAGE_ffmpeg=y
+CONFIG_PACKAGE_libffmpeg-full=y
+CONFIG_PACKAGE_enigma2=y
+CONFIG_PACKAGE_enigma2-plugin-openwebif=y
+CONFIG_PACKAGE_enigma2-plugin-systemplugins-wetekcec=y
+CONFIG_PACKAGE_enigma2-skin-pli-fullnighthd=y
+CONFIG_PACKAGE_hdmi-launcher=y
+CONFIG_PACKAGE_edid-decode=y
+CONFIG_PACKAGE_v4l-utils=y
+CONFIG_PACKAGE_alsa-utils=y
+
+# LuCI & collectd/rrdtool1 (used by hdmi-launcher charts)
+CONFIG_PACKAGE_luci=y
+CONFIG_PACKAGE_luci-app-statistics=y
+CONFIG_PACKAGE_collectd-mod-cpu=y
+CONFIG_PACKAGE_collectd-mod-cpufreq=y
+CONFIG_PACKAGE_collectd-mod-interface=y
+CONFIG_PACKAGE_collectd-mod-load=y
+CONFIG_PACKAGE_collectd-mod-memory=y
+CONFIG_PACKAGE_collectd-mod-sensors=y
+CONFIG_PACKAGE_collectd-mod-thermal=y
+CONFIG_PACKAGE_lm-sensors=y
+CONFIG_PACKAGE_ttyd=y
+
+# Domoticz (upstream OpenWrt package)
+CONFIG_PACKAGE_domoticz=y
+
+# WireGuard
+CONFIG_PACKAGE_kmod-wireguard=y
+CONFIG_PACKAGE_wireguard-tools=y
+CONFIG_PACKAGE_luci-proto-wireguard=y
+
+# NFS & SMB (client + server) + USB storage
+CONFIG_PACKAGE_block-mount=y
+CONFIG_PACKAGE_blkid=y
+CONFIG_PACKAGE_kmod-usb-storage=y
+CONFIG_PACKAGE_kmod-usb-storage-uas=y
+CONFIG_PACKAGE_kmod-fs-ext4=y
+CONFIG_PACKAGE_kmod-fs-vfat=y
+CONFIG_PACKAGE_kmod-fs-exfat=y
+CONFIG_PACKAGE_kmod-fs-cifs=y
+CONFIG_PACKAGE_kmod-fs-nfs=y
+CONFIG_PACKAGE_kmod-fs-nfs-v3=y
+CONFIG_PACKAGE_kmod-fs-nfs-v4=y
+CONFIG_PACKAGE_nfs-utils=y
+CONFIG_PACKAGE_nfs-kernel-server=y
+CONFIG_PACKAGE_nfs-kernel-server-utils=y
+CONFIG_PACKAGE_ksmbd-server=y
+CONFIG_PACKAGE_luci-app-ksmbd=y
+CONFIG_PACKAGE_wsdd2=y
+
+# CLI utilities & BusyBox QoL
+CONFIG_BUSYBOX_CUSTOM=y
+CONFIG_BUSYBOX_CONFIG_FEATURE_EDITING_HISTORY=512
+CONFIG_BUSYBOX_CONFIG_FEATURE_REVERSE_SEARCH=y
+CONFIG_BUSYBOX_CONFIG_TIMEOUT=y
+CONFIG_PACKAGE_curl=y
+CONFIG_PACKAGE_htop=y
+CONFIG_HTOP_LMSENSORS=y
+CONFIG_PACKAGE_nano=y
+CONFIG_PACKAGE_ethtool=y
+CONFIG_PACKAGE_usbutils=y
