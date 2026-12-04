@@ -615,13 +615,16 @@ static int drm_display_init(DrmDisplay *d, const char *forced_card) {
  * stays in the connector state, so Kodi and Enigma2 keep it as well. "auto"
  * gives limited range (16-235) for CEA modes such as 1080p50, which looks
  * washed out on TVs that expect full range and ignore the AVI InfoFrame.
+ *
+ * Needs DRM master like the mode set, so it is retried together with it.
+ * Returns false only while another client still holds the device.
  */
-static void drm_set_broadcast_rgb(DrmDisplay *d) {
+static bool drm_set_broadcast_rgb(DrmDisplay *d) {
     const char *want = getenv("HDMI_BROADCAST_RGB");
     const char *name;
 
     if (!want || !*want)
-        return;
+        return true;
     if (!strcmp(want, "full"))
         name = "Full";
     else if (!strcmp(want, "limited"))
@@ -630,14 +633,14 @@ static void drm_set_broadcast_rgb(DrmDisplay *d) {
         name = "Automatic";
     else {
         fprintf(stderr, "hdmi-launcher: unknown HDMI_BROADCAST_RGB=%s\n", want);
-        return;
+        return true;
     }
 
     drmModeObjectPropertiesPtr props =
         drmModeObjectGetProperties(d->fd, d->conn_id, DRM_MODE_OBJECT_CONNECTOR);
     if (!props)
-        return;
-    bool found = false;
+        return true;
+    bool found = false, done = true;
     for (uint32_t i = 0; i < props->count_props && !found; i++) {
         drmModePropertyPtr prop = drmModeGetProperty(d->fd, props->props[i]);
         if (!prop)
@@ -649,9 +652,12 @@ static void drm_set_broadcast_rgb(DrmDisplay *d) {
                 if (strcmp(prop->enums[e].name, name))
                     continue;
                 if (drmModeConnectorSetProperty(d->fd, d->conn_id, prop->prop_id,
-                                                prop->enums[e].value))
-                    perror("hdmi-launcher: Broadcast RGB");
-                else
+                                                prop->enums[e].value)) {
+                    if (errno == EACCES || errno == EBUSY)
+                        done = false;
+                    else
+                        perror("hdmi-launcher: Broadcast RGB");
+                } else
                     fprintf(stderr, "hdmi-launcher: Broadcast RGB = %s\n", name);
                 break;
             }
@@ -661,6 +667,7 @@ static void drm_set_broadcast_rgb(DrmDisplay *d) {
     drmModeFreeObjectProperties(props);
     if (!found)
         fprintf(stderr, "hdmi-launcher: connector has no Broadcast RGB property\n");
+    return done;
 }
 
 static void on_page_flip(int fd, unsigned int frame, unsigned int sec,
@@ -679,8 +686,10 @@ static int drm_display_present(DrmDisplay *d, int buf_idx) {
 
     if (!d->mode_set) {
         int rc = -1;
-        drm_set_broadcast_rgb(d);
+        bool rgb_done = false;
         for (int attempt = 0; attempt < 20 && g_running; attempt++) {
+            if (!rgb_done)
+                rgb_done = drm_set_broadcast_rgb(d);
             rc = drmModeSetCrtc(d->fd, d->crtc_id, fb->fb_id, 0, 0,
                                 &d->conn_id, 1, &d->mode);
             if (rc == 0) break;
