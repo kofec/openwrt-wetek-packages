@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=hdmi-launcher
 PKG_VERSION:=1.0
-PKG_RELEASE:=8
+PKG_RELEASE:=9
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 
@@ -25,6 +25,7 @@ endef
 define Package/hdmi-launcher/conffiles
 /etc/hdmi-launcher/enigma2.sh
 /etc/hdmi-launcher/lang
+/etc/config/hdmi-ui
 endef
 
 define Build/Prepare
@@ -55,6 +56,9 @@ define Package/hdmi-launcher/install
 
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/hdmi-ui.init $(1)/etc/init.d/hdmi-ui
+
+	$(INSTALL_DIR) $(1)/etc/config
+	$(INSTALL_CONF) ./files/hdmi-ui.config $(1)/etc/config/hdmi-ui
 endef
 
 $(eval $(call BuildPackage,hdmi-launcher))
