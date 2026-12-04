@@ -105,7 +105,7 @@ diff --git a/lib/gdi/fb.cpp b/lib/gdi/fb.cpp
 diff --git a/lib/service/servicedrmprime.cpp b/lib/service/servicedrmprime.cpp
 --- a/lib/service/servicedrmprime.cpp
 +++ b/lib/service/servicedrmprime.cpp
-@@ -1143,20 +1143,41 @@ static inline int16_t scaleSample(int16_t s, int gain_q15)
+@@ -1143,20 +1143,61 @@ static inline int16_t scaleSample(int16_t s, int gain_q15)
  
  void eServiceDrmPrime::audioThread()
  {
@@ -113,7 +113,7 @@ diff --git a/lib/service/servicedrmprime.cpp b/lib/service/servicedrmprime.cpp
 -	if (!dev || !*dev)
 -		dev = "wetekhdmi";
 +	const char *env_dev = getenv("ENIGMA_ALSA_PCM");
-+	const char *candidates[6];
++	const char *candidates[8];
 +	int ncand = 0;
 +	if (env_dev && *env_dev)
 +	{
@@ -121,9 +121,29 @@ diff --git a/lib/service/servicedrmprime.cpp b/lib/service/servicedrmprime.cpp
 +	}
 +	else
 +	{
++		/* Pi 4 has one HDMI sound card per port (vc4hdmi0, vc4hdmi1), older
++		 * Pis a single "vc4hdmi". Try the card of the connected port first. */
++		auto connected = [](const char *conn) {
++			for (int c = 0; c < 4; ++c)
++			{
++				char path[64], st[16] = "";
++				snprintf(path, sizeof(path), "/sys/class/drm/card%d-%s/status", c, conn);
++				FILE *f = fopen(path, "r");
++				if (!f)
++					continue;
++				bool on = fgets(st, sizeof(st), f) && !strncmp(st, "connected", 9);
++				fclose(f);
++				if (on)
++					return true;
++			}
++			return false;
++		};
++		bool hdmi1_first = connected("HDMI-A-2") && !connected("HDMI-A-1");
 +		candidates[ncand++] = "wetekhdmi";
 +		candidates[ncand++] = "default:CARD=vc4hdmi";
 +		candidates[ncand++] = "hdmi:CARD=vc4hdmi,DEV=0";
++		candidates[ncand++] = hdmi1_first ? "hdmi:CARD=vc4hdmi1,DEV=0" : "hdmi:CARD=vc4hdmi0,DEV=0";
++		candidates[ncand++] = hdmi1_first ? "hdmi:CARD=vc4hdmi0,DEV=0" : "hdmi:CARD=vc4hdmi1,DEV=0";
 +		candidates[ncand++] = "plughw:CARD=vc4hdmi,DEV=0";
 +		candidates[ncand++] = "default";
 +		candidates[ncand++] = "plughw:0,0";
