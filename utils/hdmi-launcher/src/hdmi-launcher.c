@@ -37,6 +37,8 @@
 #define MAX_INPUT_DEVS 16
 #define STATS_POLL_MS 3000
 #define HDMI_OFF_DELAY_MS 10000
+/* exit status for hdmi-session-manager: the HDMI sink went away */
+#define EXIT_HDMI_GONE 3
 #define TOAST_DURATION_MS 6000
 
 #define DEFAULT_STATE_FILE "/tmp/hdmi_next_session"
@@ -773,7 +775,7 @@ static bool drm_connector_connected(const DrmDisplay *d) {
 /*
  * With the TV unplugged (or off, for TVs that drop hot plug in standby) a
  * running CRTC keeps the HDMI PLL, the encoder and OSD scanout going for
- * nothing. Turn the CRTC off; the next present does a full mode set again.
+ * nothing. Turn the CRTC off (and skip restoring the saved CRTC on exit).
  */
 static void drm_output_off(DrmDisplay *d) {
     if (drmModeSetCrtc(d->fd, d->crtc_id, 0, 0, 0, NULL, 0, NULL) != 0) {
@@ -1956,6 +1958,7 @@ int main(int argc, char *argv[]) {
     cairo_surface_t *rrd_surf = NULL;
     char rrd_err[256] = { 0 };
     bool dirty = true;
+    int exit_rc = 0;
 
     while (g_running) {
         uint64_t now = now_ms();
@@ -1980,17 +1983,18 @@ int main(int argc, char *argv[]) {
             last_poll = now;
             dirty = true;
 
+            /*
+             * TV or projector gone: turn the output off and exit, so the
+             * session manager waits for it with no DRM client at all.
+             */
             if (drm_connector_connected(&disp)) {
                 disp.disc_since = 0;
-                if (disp.output_off) {
-                    disp.output_off = false;
-                    fprintf(stderr, "hdmi-launcher: HDMI connected, output on\n");
-                }
-            } else if (!disp.output_off) {
-                if (!disp.disc_since)
-                    disp.disc_since = now;
-                else if (now - disp.disc_since >= HDMI_OFF_DELAY_MS)
-                    drm_output_off(&disp);
+            } else if (!disp.disc_since) {
+                disp.disc_since = now;
+            } else if (now - disp.disc_since >= HDMI_OFF_DELAY_MS) {
+                drm_output_off(&disp);
+                exit_rc = EXIT_HDMI_GONE;
+                break;
             }
         }
 
@@ -2072,5 +2076,5 @@ int main(int argc, char *argv[]) {
     fonts_cleanup(&fonts);
     drm_display_cleanup(&disp);
 
-    return 0;
+    return exit_rc;
 }

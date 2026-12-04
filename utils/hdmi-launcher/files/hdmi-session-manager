@@ -27,6 +27,28 @@ wait_for_kodi_exit() {
     done
 }
 
+hdmi_connected() {
+    local s st
+    for s in /sys/class/drm/card*-HDMI-A-*/status; do
+        [ -r "$s" ] || continue
+        read -r st < "$s"
+        [ "$st" = "connected" ] && return 0
+    done
+    return 1
+}
+
+# Launcher startuje dopiero, gdy TV/rzutnik jest podlaczony (stan z przerwania
+# HPD w sysfs, bez otwierania DRM). Bez odbiornika zaden proces nie trzyma
+# DRM, wyjscie HDMI jest wylaczone, a box chlodniejszy.
+wait_for_hdmi() {
+    hdmi_connected && return 0
+    echo "Czekam na podlaczenie TV/rzutnika (HDMI)"
+    while ! hdmi_connected; do
+        sleep 2
+    done
+    echo "HDMI podlaczone, start launchera"
+}
+
 echo "launcher" > "$STATE_FILE"
 
 while true; do
@@ -67,13 +89,15 @@ while true; do
             ;;
 
         launcher|*)
+            wait_for_hdmi
             /usr/bin/hdmi-launcher "$STATE_FILE" &
             CHILD_PID=$!
             wait "$CHILD_PID"
             RC=$?
             CHILD_PID=""
-            # Jezeli launcher wyszedl z bledem (np. chwilowy brak HDMI), odczekaj przed ponowieniem
-            [ "$RC" -ne 0 ] && sleep 2
+            # 3 = odbiornik HDMI zniknal: launcher sam wylaczyl wyjscie,
+            # wracamy do czekania. Inny blad: odczekaj przed ponowieniem.
+            [ "$RC" -ne 0 ] && [ "$RC" -ne 3 ] && sleep 2
             ;;
     esac
     sleep 1
