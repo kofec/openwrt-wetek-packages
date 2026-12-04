@@ -36,6 +36,7 @@
 #define MAX_TILES 3
 #define MAX_INPUT_DEVS 16
 #define STATS_POLL_MS 3000
+#define HDMI_OFF_DELAY_MS 10000
 #define TOAST_DURATION_MS 6000
 
 #define DEFAULT_STATE_FILE "/tmp/hdmi_next_session"
@@ -128,6 +129,9 @@ typedef struct {
     int front;
     bool mode_set;
     bool use_page_flip;
+    char status_path[64];
+    bool output_off;
+    uint64_t disc_since;
 } DrmDisplay;
 
 typedef struct {
@@ -464,6 +468,13 @@ static int try_open_drm_card(const char *path, bool require_meson, DrmDisplay *d
     d->saved_crtc = saved;
     d->use_page_flip = true;
 
+    int card_idx;
+    const char *type_name = drmModeGetConnectorTypeName(conn->connector_type);
+    if (type_name && sscanf(path, "/dev/dri/card%d", &card_idx) == 1)
+        snprintf(d->status_path, sizeof(d->status_path),
+                 "/sys/class/drm/card%d-%s-%u/status",
+                 card_idx, type_name, conn->connector_type_id);
+
     drmModeFreeConnector(conn);
     drmModeFreeResources(res);
     return 0;
@@ -739,6 +750,39 @@ static int drm_display_present(DrmDisplay *d, int buf_idx) {
     }
     d->front = buf_idx;
     return 0;
+}
+
+/*
+ * Connector status as the kernel last saw it (hot plug interrupt); reading
+ * it from sysfs does not probe the connector or read the EDID again.
+ */
+static bool drm_connector_connected(const DrmDisplay *d) {
+    char buf[32] = "";
+
+    if (!d->status_path[0])
+        return true;
+    FILE *f = fopen(d->status_path, "r");
+    if (!f)
+        return true;
+    if (!fgets(buf, sizeof(buf), f))
+        buf[0] = '\0';
+    fclose(f);
+    return strncmp(buf, "disconnected", 12) != 0;
+}
+
+/*
+ * With the TV unplugged (or off, for TVs that drop hot plug in standby) a
+ * running CRTC keeps the HDMI PLL, the encoder and OSD scanout going for
+ * nothing. Turn the CRTC off; the next present does a full mode set again.
+ */
+static void drm_output_off(DrmDisplay *d) {
+    if (drmModeSetCrtc(d->fd, d->crtc_id, 0, 0, 0, NULL, 0, NULL) != 0) {
+        perror("hdmi-launcher: output off");
+        return;
+    }
+    d->output_off = true;
+    d->mode_set = false;
+    fprintf(stderr, "hdmi-launcher: HDMI disconnected, output off\n");
 }
 
 static void drm_display_cleanup(DrmDisplay *d) {
@@ -1935,9 +1979,22 @@ int main(int argc, char *argv[]) {
             }
             last_poll = now;
             dirty = true;
+
+            if (drm_connector_connected(&disp)) {
+                disp.disc_since = 0;
+                if (disp.output_off) {
+                    disp.output_off = false;
+                    fprintf(stderr, "hdmi-launcher: HDMI connected, output on\n");
+                }
+            } else if (!disp.output_off) {
+                if (!disp.disc_since)
+                    disp.disc_since = now;
+                else if (now - disp.disc_since >= HDMI_OFF_DELAY_MS)
+                    drm_output_off(&disp);
+            }
         }
 
-        if (dirty) {
+        if (dirty && !disp.output_off) {
             render_frame(&disp, &fonts, &stats, tiles, tile_count, selected, lang,
                          show_rrd_modal, rrd_chart_idx, rrd_span_idx,
                          rrd_surf, rrd_err, toast_msg);
